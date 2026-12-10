@@ -64,7 +64,6 @@ UPII_PRD.md
 # Status walkthroughs (point-in-time snapshots)
 docs/walkthrough*.md
 
-# Demo data derived from real partner/meeting notes
 demo_data_v2/
 
 # Seeds the demo store from demo_data_v2/ above; bypasses the deterministic ingest
