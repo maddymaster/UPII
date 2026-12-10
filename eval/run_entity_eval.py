@@ -6,7 +6,7 @@ output against ``eval/entities/gold.json`` — set-based precision / recall / F1
 type (PERSON / ORG / PROJECT) and overall (micro-averaged). Writes
 ``eval/results/entity_REPORT.md`` and ``entity_results.json``.
 
-Precision-first: the gate is **overall precision ≥ 0.80** (the grant target). Recall
+Precision-first: the gate is **overall precision ≥ 0.80** (the precision target). Recall
 and F1 are reported alongside but do not gate — a precision claim should not be
 satisfied by extracting nothing, so recall is always shown so the trade-off is
 visible.

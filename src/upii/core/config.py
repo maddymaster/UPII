@@ -44,8 +44,8 @@ class Config:
     # signal is LIVE and available (raise it via `upii ask --w-relational`), but on the
     # retrieval eval it is not yet net-positive — boosting on a non-discriminating query
     # entity (e.g. the product's own name) can displace a better semantic hit, dipping
-    # Recall@1 while Recall@10 holds. Kept at 0 until it is tuned to help; see
-    # eval/results/REPORT.md and docs/evidence.md (Phase 4).
+    # Recall@1 while Recall@10 holds. Kept at 0 until it is tuned to help on the
+    # retrieval eval.
     fusion_weight_relational: float = 0.0
     # Recency / calendar-proximity half-life in days: a chunk/event this old
     # contributes half of a fresh one to the temporal signal.
