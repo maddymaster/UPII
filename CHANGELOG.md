@@ -6,13 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Versions remain `0.x` until signed installers ship as `v1.0.0`.
 
-> **Note on `scripts/demo/*.sh`.** Entries below refer to the per-milestone demo
+> **Note on `scripts/demo/*.sh`.** Entries below refer to the demo
 > scripts. Those are internal recording tooling and are **not distributed** with this
 > repository. Every number they produced is reproducible from the public entry points
-> instead — see [`docs/evidence.md`](docs/evidence.md) for the exact commands. The
-> historical entries are left unedited as a record of what changed when.
+> instead: the scripts in [`scripts/bench/`](scripts/bench/) and [`eval/`](eval/README.md).
+> The historical entries are left unedited as a record of what changed when.
 
 ## [Unreleased]
+
+### Removed
+
+- `docs/evidence.md`, and the README section listing planned work. `.gitignore` no longer
+  names internal files; it keeps neutral patterns only.
 
 ### Fixed
 
@@ -256,14 +261,14 @@ Versions remain `0.x` until signed installers ship as `v1.0.0`.
 - `scripts/demo/phase3_demo.sh` — closing text and header comment no longer claim the
   relational signal "has no data source (T1.4)". Since Phase 4 it reads a real graph;
   it ships at weight 0 because enabling it was not net-positive on the retrieval eval.
-  The "Next" line now points at Tranche-2 relational-signal tuning.
+  The "Next" line now points at relational-signal tuning.
 - `pyproject.toml` — pin `mcp>=1.2.0,<2` (optional `mcp` extra and `dev`). mcp 2.0
   removed `mcp.shared.memory.create_connected_server_and_client_session`, which
   `tests/test_mcp_server.py` uses.
 
 ### Docs
 
-- `docs/tranche1_jury_walkthrough.md` — re-verified on the recording machine
+- Demo walkthrough (kept outside the repository) — re-verified on the recording machine
   (Python 3.12 clean clone at `~/Developer/UPII`): corrected the machine string
   (M5 Max, 18-core CPU, 48 GB), flagged that the committed Phase-1 `REPORT.md` was
   measured on a different machine (10-core M5, 16 GB) and must be re-run or narrated as
@@ -314,14 +319,12 @@ real CLI, and fixed with regression cover before any Phase 6 work starts.
 
 ### Docs
 
-- `docs/tranche1_completion_report.md` — Tranche-1 completion report for the KITS
-  reviewer (grant Milestone 6 / Phase 5). One section per Tranche-1 milestone
-  (Phases 1, 2, 3, 4, 4b) with the Annexure-1 milestone and Completion-Demonstration
-  wording quoted verbatim, the committed artifact, the headline number, the version it
+- Completion report (kept outside the repository). One section per phase
+  (Phases 1, 2, 3, 4, 4b) with the committed artifact, the headline number, the version it
   shipped in, and a plain-English summary. Consolidated flag table (F-1…F-10) states
   every internal stretch target that was missed with the honest measured number and the
-  conservative MoA baseline it does satisfy — including the Phase 3 fusion-uplift gap
-  (0.000 over semantic-only) and the unfiled provisional patent. Appendix A is the
+  conservative baseline it does satisfy — including the Phase 3 fusion-uplift gap
+  (0.000 over semantic-only). Appendix A is the
   demo-video recording checklist; Appendix B the regeneration commands; Appendix C a
   version/tag ledger (notes that no `v0.6.0` git tag exists).
 
@@ -489,14 +492,15 @@ These are feature-level changes, so they release as `v0.6.0` — not as a patch.
   drift apart.
 - `tests/test_batch_ingest.py` — batch ingest matches the per-document path
   exactly, and a mid-batch edit cannot resurrect deleted vectors.
-- `docs/evidence.md` — running index of milestone → artifact → headline number.
+- `docs/evidence.md` — index of headline numbers and their artifacts (since removed
+  from the repository).
 - `docs/mcp_server_scope.md` — scope for exposing `upii_search` / `upii_ask` as
   local MCP tools.
 - This changelog.
 
 ### Changed
 - README rewritten for a public developer audience: cited-answer example,
-  quickstart, comparison table and roadmap, replacing the previous internal
+  quickstart and comparison table, replacing the previous internal
   framing.
 - Repository prepared for public release — internal strategy, product-requirement
   and programme material is no longer tracked (retained locally via
