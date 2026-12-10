@@ -87,10 +87,60 @@ def test_second_answer_with_out_of_range_citation_is_rejected(monkeypatch):
     assert a.found and a.cited == [] and a.text == UNCITED
 
 
-def test_second_answer_not_found_falls_back_to_first_answer(monkeypatch):
+def test_second_answer_not_found_is_not_found(monkeypatch):
+    # T-063 (human decision 2026-12-11): the re-ask's NOT_FOUND token is an abstention.
+    # Under T-062 this fell back to the first answer (found, uncited).
     llm = _llm(monkeypatch, (UNCITED, _usage(100, 10, 1000)), ("NOT_FOUND", _usage(120, 2, 900)))
     a = llm.answer("q", _chunks())
-    assert a.found and a.cited == [] and a.text == UNCITED
+    assert not a.found and a.cited == [] and a.text == NOT_FOUND_MESSAGE
+    assert a.usage.latency_ms == 1900 and a.reask == _usage(120, 2, 900)
+
+
+# -- T-063: a refusal in words, confirmed with the token on the re-ask, is not found ------
+REFUSAL = "I couldn't find any information about our parental leave policy in the provided context."
+
+
+def test_refusal_then_token_is_not_found(monkeypatch):
+    llm = _llm(monkeypatch, (REFUSAL, _usage(100, 20, 1000)), ("NOT_FOUND", _usage(120, 2, 900)))
+    a = llm.answer("What is our parental leave policy?", _chunks())
+    assert len(llm.prompts) == 2
+    assert (a.found, a.cited, a.text) == (False, [], NOT_FOUND_MESSAGE)
+    assert (a.usage.input_tokens, a.usage.output_tokens, a.usage.latency_ms) == (220, 22, 1900)
+    assert a.reask is not None
+
+
+@pytest.mark.parametrize("second", ["NOT FOUND", "NOT-FOUND", "NOTFOUND", "Sorry. NOT_FOUND", "NOT_FOUND [1]"])
+def test_reask_token_and_uncited_variants_are_not_found(monkeypatch, second):
+    llm = _llm(monkeypatch, (REFUSAL, _usage(100, 20, 1000)), (second, _usage(120, 2, 900)))
+    a = llm.answer("q", _chunks())
+    assert (a.found, a.cited, a.text) == (False, [], NOT_FOUND_MESSAGE)
+
+
+def test_reask_cited_variant_is_an_answer(monkeypatch):
+    # Same rule as the first call: a cited "NOT FOUND" quotes a document, it does not decline.
+    llm = _llm(monkeypatch, (UNCITED, _usage(100, 10, 1000)), ("The page returned 404 NOT FOUND [1].", _usage(120, 12, 900)))
+    a = llm.answer("q", _chunks())
+    assert a.found and a.cited == [1]
+
+
+def test_refusal_twice_in_words_stays_found_uncited(monkeypatch):
+    llm = _llm(monkeypatch, (REFUSAL, _usage(100, 20, 1000)), ("There is no mention of that in my files.", _usage(120, 12, 900)))
+    a = llm.answer("q", _chunks())
+    assert (a.found, a.cited, a.text) == (True, [], REFUSAL)  # T-061 label path, as before
+
+
+def test_reask_provider_error_is_not_an_abstention(monkeypatch):
+    llm = _llm(monkeypatch, (REFUSAL, _usage(100, 20, 1000)), ("Connection Failed: NOT FOUND", _usage(120, 5, 50, True)))
+    a = llm.answer("q", _chunks())
+    assert (a.found, a.cited, a.text) == (True, [], REFUSAL)
+
+
+@pytest.mark.parametrize("which", ["first", "reask"])
+def test_prompts_carry_the_stricter_not_found_line(monkeypatch, which):
+    llm = _llm(monkeypatch, (UNCITED, _usage(100, 10, 1000)), (CITED, _usage(120, 12, 1500)))
+    llm.answer("q", _chunks())
+    prompt = llm.prompts[0 if which == "first" else 1]
+    assert "your whole reply must be exactly NOT_FOUND: no explanation, no apology" in prompt
 
 
 def test_mock_mode_is_not_reasked(monkeypatch):
