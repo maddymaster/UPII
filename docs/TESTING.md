@@ -115,7 +115,7 @@ upii ask "What is the Q3 budget?" --debug
 the **Temporal** column is the same value on every row, and **Dominant** is always
 `semantic`. In this version, ranking is driven by the semantic (vector) signal
 alone. The other two signals are built and visible but not yet fed by data — that
-work (extracting a knowledge graph during ingestion) is the next milestone. So if
+work (extracting a knowledge graph during ingestion) is planned for a later version. So if
 you see all-zero Relational, that's the current state, working as documented.
 
 > Make your terminal reasonably wide (~100 columns) so the number columns aren't

@@ -23,6 +23,5 @@
 
 ## 5. Artifacts
 - [ ] `qa_plan.md` available
-- [ ] `tranche1_jury_walkthrough.md` still matches the CLI (commands and flags verified)
 - [ ] `CHANGELOG.md` has a dated section for this version
-- [ ] `evidence.md` headline numbers match the committed REPORTs
+- [ ] README headline numbers match a fresh run of the bench and eval scripts

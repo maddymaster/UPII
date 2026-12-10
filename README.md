@@ -222,16 +222,6 @@ python scripts/bench/scale_check.py --docs 500 --paras 60              # scale +
 | Works fully offline | ✅ | ❌ | usually |
 | Consent-gated ambient capture | ✅ | ❌ | ❌ |
 
-## Roadmap
-
-- **Tune the relational signal to net-positive** — it re-ranks on knowledge-graph entity overlap but currently isn't a clear win on the eval, so it ships weight-0; make it help before enabling by default
-- **Batched vector writes** — remove the per-document LanceDB append that caps ingestion throughput
-- **MCP server** — expose `upii_search` / `upii_ask` as local MCP tools so Claude, Cursor, and other agents can use your private, cited memory ([scope](docs/mcp_server_scope.md))
-- Mail + calendar connectors (consent-gated)
-- Answer verification / abstention
-- Signed installers for macOS, Windows, Linux
-- `upii forget` — user-facing verified deletion
-
 ## Contributing
 
 Issues and PRs welcome. Start with:
