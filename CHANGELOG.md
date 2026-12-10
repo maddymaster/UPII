@@ -16,7 +16,7 @@ Versions remain `0.x` until signed installers ship as `v1.0.0`.
 
 ### Removed
 
-- `docs/evidence.md`, and the README section listing planned work. `.gitignore` no longer
+- The headline-numbers index under `docs/`, and the README section listing planned work. `.gitignore` no longer
   names internal files; it keeps neutral patterns only.
 
 ### Fixed
@@ -492,8 +492,8 @@ These are feature-level changes, so they release as `v0.6.0` — not as a patch.
   drift apart.
 - `tests/test_batch_ingest.py` — batch ingest matches the per-document path
   exactly, and a mid-batch edit cannot resurrect deleted vectors.
-- `docs/evidence.md` — index of headline numbers and their artifacts (since removed
-  from the repository).
+- An index of headline numbers and their artifacts under `docs/` (since removed from
+  the repository).
 - `docs/mcp_server_scope.md` — scope for exposing `upii_search` / `upii_ask` as
   local MCP tools.
 - This changelog.
