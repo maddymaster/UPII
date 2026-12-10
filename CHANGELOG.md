@@ -18,6 +18,17 @@ Versions remain `0.x` until signed installers ship as `v1.0.0`.
 
 - `upii ask` / `upii search` no longer create a store in an empty folder. A check at the CLI entry point now returns early with a clear message when `upii.db` is absent, instead of letting `SearchEngine()` and `LocalVectorStore()` create files as a side effect (T-053).
 
+### Changed
+
+- An answer that cites nothing is asked once more (T-062). When the model returns a found answer
+  with no [n] citation, `LocalLLM.answer()` asks again with a stricter instruction to cite. The
+  second answer is kept only if it cites at least one source and every [n] in it was in the
+  context; otherwise the first answer is kept and `upii ask` and the overlay show the closest
+  passage, labelled as not cited, as before. Never more than one re-ask. Abstentions, cited
+  answers, mock replies and provider errors (Gemini errors, connection failures) are not
+  re-asked. When a re-ask runs, `usage` is the total of both calls. The switch is the module
+  constant `REASK_UNCITED` (a config setting is a follow-up).
+
 ### Added
 
 - Tokens and latency per answer (T-005). Every answer that calls the model reports `usage`:

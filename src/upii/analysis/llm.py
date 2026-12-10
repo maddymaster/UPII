@@ -19,6 +19,17 @@ _NOT_FOUND_RE = re.compile(r"\bNOT_FOUND\b")
 _NOT_FOUND_VARIANT_RE = re.compile(r"\bNOT[ -]?FOUND\b")  # NOT FOUND, NOT-FOUND, NOTFOUND
 _CITATION_RE = re.compile(r"\[(\d{1,3})\]")
 
+# Re-ask once when a found answer cites no source (T-062). Module constant for now;
+# moving it to config is a follow-up (config.py is outside this change).
+REASK_UNCITED = True
+
+# Replies that are a provider failure, not a model answer: never re-asked.
+_PROVIDER_ERROR_PREFIXES = (
+    "Gemini API Error:",
+    "Connection Failed:",
+    "Error: Empty or malformed response from Gemini.",
+)
+
 
 def estimate_tokens(text: Optional[str]) -> int:
     """Rough token count when the model reports none: about 4 characters per token, at least 1."""
@@ -52,7 +63,16 @@ class Answer:
     text: str
     found: bool
     cited: List[int] = field(default_factory=list)  # 1-based indices into the chunks given
-    usage: Optional[Usage] = None  # None when no model was called
+    usage: Optional[Usage] = None  # None when no model was called; with a re-ask, both calls summed
+    reask: Optional[Usage] = None  # the re-ask call alone; None when there was no re-ask (internal)
+
+
+def _sum_usage(first: Usage, second: Usage) -> Usage:
+    """What an answer cost over two model calls: counts and latency added."""
+    return Usage(input_tokens=first.input_tokens + second.input_tokens,
+                 output_tokens=first.output_tokens + second.output_tokens,
+                 latency_ms=first.latency_ms + second.latency_ms,
+                 model=second.model, estimated=first.estimated or second.estimated)
 
 
 class LocalLLM:
@@ -209,6 +229,19 @@ Instructions:
 
 Answer:"""
 
+    def _reask_prompt(self, question: str, chunks: List[Chunk]) -> str:
+        """The answer prompt plus a stricter instruction to cite (used once, by :meth:`answer`)."""
+        base = self._answer_prompt(question, chunks).rstrip()[: -len("Answer:")].rstrip()
+        return base + f"""
+7. Your previous answer cited no source. Answer again. Put the source number, like [1], after every fact you use.
+8. Use only the source numbers listed above. If the context does not contain the answer, reply with exactly {NOT_FOUND_TOKEN} and nothing else.
+
+Answer:"""
+
+    def _is_provider_error(self, text: str) -> bool:
+        """True for mock replies and provider failures (not a model answer worth re-asking)."""
+        return self.is_mock or text.startswith(_PROVIDER_ERROR_PREFIXES)
+
     def answer(self, question: str, chunks: List[Chunk]) -> "Answer":
         """Grounded answer with a structured abstention flag and the sources it cites.
 
@@ -221,6 +254,13 @@ Answer:"""
         Uppercase variants ("NOT FOUND", "NOT-FOUND") are also treated as abstentions
         when the answer cites no source. A cited variant (e.g. "404 NOT FOUND [1]")
         survives because the citation proves it is quoting a document, not declining.
+
+        A found answer that cites nothing is asked once more with a stricter instruction
+        to cite (``REASK_UNCITED``). The second answer is kept only if it cites at least
+        one source and every [n] in it is a source that was in the context; otherwise
+        the first answer is returned unchanged (found, ``cited=[]``), and callers show
+        the closest passage as before. Never more than one re-ask; mock replies and
+        provider errors are not re-asked. ``usage`` then covers both calls.
         """
         if not chunks:
             return Answer(text=NOT_FOUND_MESSAGE, found=False, cited=[])
@@ -233,7 +273,18 @@ Answer:"""
         # Uppercase NOT FOUND / NOT-FOUND without citations -> abstain.
         if not cited and _NOT_FOUND_VARIANT_RE.search(raw):
             return Answer(text=NOT_FOUND_MESSAGE, found=False, cited=[], usage=usage)
-        return Answer(text=raw, found=True, cited=cited, usage=usage)
+        if cited or not REASK_UNCITED or self._is_provider_error(raw):
+            return Answer(text=raw, found=True, cited=cited, usage=usage)
+
+        text2, usage2 = self._generate_with_usage(self._reask_prompt(question, chunks))
+        total = _sum_usage(usage, usage2)
+        raw2 = (text2 or "").strip()
+        numbers = [int(n) for n in _CITATION_RE.findall(raw2)]
+        keep = (numbers and all(1 <= n <= len(chunks) for n in numbers)
+                and not _NOT_FOUND_RE.search(raw2) and not self._is_provider_error(raw2))
+        if keep:
+            return Answer(text=raw2, found=True, cited=sorted(set(numbers)), usage=total, reask=usage2)
+        return Answer(text=raw, found=True, cited=[], usage=total, reask=usage2)
 
     def answer_with_citations(self, question: str, chunks: List[Chunk]) -> str:
         """Generates an answer using the provided chunks as context (raw model text)."""
