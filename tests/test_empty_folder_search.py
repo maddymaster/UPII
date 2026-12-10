@@ -1,15 +1,18 @@
 """T-053: upii ask/search must not create a store in an empty folder."""
 import os
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
 EXPECTED = "No UPII memory found in this folder."
 
 
-def _run(cmd, cwd):
+def _run(cmd_args, cwd):
+    # Replace the first element (typically 'python') with the running interpreter.
+    cmd_args[0] = sys.executable
     return subprocess.run(
-        cmd, capture_output=True, text=True, cwd=cwd,
+        cmd_args, capture_output=True, text=True, cwd=cwd, env={**os.environ, "PYTHONPATH": str(Path(__file__).parent.parent / "src")},
     )
 
 
