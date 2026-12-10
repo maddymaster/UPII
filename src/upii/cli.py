@@ -336,8 +336,14 @@ def search(query: str, limit: int = 5, time: str = typer.Option(None, help="Time
     """Search for relevant documents."""
     from upii.analysis.search import SearchEngine
     
+    if not os.path.exists(config.db_path):
+        console.print("[yellow]No UPII memory found in this folder.[/yellow]")
+        console.print("  Run [bold]upii ingest <path>[/bold] to create one, or point")
+        console.print("  to a memory folder with [bold]--data-dir /path/to/memory[/bold].")
+        return
+
     console.print(f"[bold green]Searching[/bold green] for: '{query}' (Time: {time})")
-    
+
     engine = SearchEngine()
     try:
         results = engine.search(query, time_filter=time, limit=limit)
@@ -372,6 +378,12 @@ def ask(
     from upii.core.types import RankedChunk
 
     console.print(f"[bold magenta]Asking:[/bold magenta] {question}")
+
+    if not os.path.exists(config.db_path):
+        console.print("[yellow]No UPII memory found in this folder.[/yellow]")
+        console.print("  Run [bold]upii ingest <path>[/bold] to create one, or point")
+        console.print("  to a memory folder with [bold]--data-dir /path/to/memory[/bold].")
+        return
 
     # Per-call weight overrides (None -> fall back to config).
     weights = {"semantic": w_semantic, "temporal": w_temporal, "relational": w_relational}
