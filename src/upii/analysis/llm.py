@@ -222,7 +222,7 @@ User/My Query: {question}
 Instructions:
 1. Answer using the context provided as your primary memory.
 2. If drafting content, adopt the style found in the context.
-3. If the context does not contain the answer, reply with exactly {NOT_FOUND_TOKEN} and nothing else. Do not guess.
+3. If the context does not contain the answer, your whole reply must be exactly {NOT_FOUND_TOKEN}: no explanation, no apology, no sentence saying you could not find it. Do not guess.
 4. NEVER say "As an AI" or "I am a large language model" or mention "Gemini". You are my Second Brain.
 5. CITE YOUR SOURCES like [1] only if you are referencing specific facts from my files.
 6. Be concise, direct, and helpful.
@@ -261,6 +261,11 @@ Answer:"""
         the first answer is returned unchanged (found, ``cited=[]``), and callers show
         the closest passage as before. Never more than one re-ask; mock replies and
         provider errors are not re-asked. ``usage`` then covers both calls.
+
+        If the re-ask replies with the ``NOT_FOUND`` token (or an uncited uppercase
+        variant, the same rule as the first call), the answer is not found (T-063): a
+        model that declined in its own words and then confirms with the token is
+        reported as an abstention, not as an uncited answer.
         """
         if not chunks:
             return Answer(text=NOT_FOUND_MESSAGE, found=False, cited=[])
@@ -280,8 +285,13 @@ Answer:"""
         total = _sum_usage(usage, usage2)
         raw2 = (text2 or "").strip()
         numbers = [int(n) for n in _CITATION_RE.findall(raw2)]
+        # The re-ask abstains with the token: not found (T-063). Same rule as the first call.
+        if not self._is_provider_error(raw2) and (
+                _NOT_FOUND_RE.search(raw2)
+                or (not any(1 <= n <= len(chunks) for n in numbers) and _NOT_FOUND_VARIANT_RE.search(raw2))):
+            return Answer(text=NOT_FOUND_MESSAGE, found=False, cited=[], usage=total, reask=usage2)
         keep = (numbers and all(1 <= n <= len(chunks) for n in numbers)
-                and not _NOT_FOUND_RE.search(raw2) and not self._is_provider_error(raw2))
+                and not self._is_provider_error(raw2))
         if keep:
             return Answer(text=raw2, found=True, cited=sorted(set(numbers)), usage=total, reask=usage2)
         return Answer(text=raw, found=True, cited=[], usage=total, reask=usage2)

@@ -145,7 +145,39 @@ def test_cli_model_abstention_lists_no_sources(memory):
     assert "Sources used" not in result.stdout
 
 
+REFUSAL = "I couldn't find any information about that in the provided context."
+
+
+def test_cli_refusal_confirmed_on_reask_is_not_found(memory):
+    """T-063: a refusal in words, then NOT_FOUND on the single re-ask -> not found, no passage."""
+    from upii.cli import UNCITED_LABEL, app
+
+    memory.side_effect = [{"response": REFUSAL}, {"response": "NOT_FOUND"}]
+    result = CliRunner().invoke(app, ["ask", RELATED])
+    assert result.exit_code == 0, result.output
+    assert NOT_FOUND_MESSAGE in result.stdout
+    assert UNCITED_LABEL not in result.stdout and "Sources used" not in result.stdout
+    assert memory.call_count == 2
+
+
 # -- HTTP API -----------------------------------------------------------------
+def test_api_refusal_confirmed_on_reask_is_not_found(memory):
+    """T-063: /ask reports found=false, no sources, and usage for both model calls."""
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+
+    from upii.api.server import create_app
+
+    memory.side_effect = [{"response": REFUSAL, "prompt_eval_count": 100, "eval_count": 20},
+                          {"response": "NOT_FOUND", "prompt_eval_count": 120, "eval_count": 2}]
+    client = TestClient(create_app(), base_url="http://127.0.0.1")
+    resp = client.post("/ask", json={"question": RELATED}).json()
+    assert resp["found"] is False and resp["sources"] == []
+    assert resp["answer"] == NOT_FOUND_MESSAGE
+    assert (resp["usage"]["input_tokens"], resp["usage"]["output_tokens"]) == (220, 22)
+    assert memory.call_count == 2
+
+
 def test_api_unrelated_not_found_and_relevant_answers(memory):
     pytest.importorskip("fastapi")
     from fastapi.testclient import TestClient

@@ -25,6 +25,14 @@ Versions remain `0.x` until signed installers ship as `v1.0.0`.
 
 ### Changed
 
+- A model that declines in its own words and then confirms with `NOT_FOUND` is reported as not
+  found (T-063). When the single re-ask for an uncited answer (T-062) replies with the
+  `NOT_FOUND` token, or an uncited `NOT FOUND` / `NOT-FOUND` / `NOTFOUND`, the answer is now
+  `found: false` with no sources, on HTTP `/ask`, MCP `upii_ask`, `upii ask` and the overlay.
+  Before, it fell back to the first answer (`found: true`, nothing cited). `usage` covers both
+  calls. Same field and type; the value changes for these answers. The answer prompt also says
+  the whole reply must be exactly `NOT_FOUND`, with no explanation or apology, when the context
+  lacks the answer.
 - An answer that cites nothing is asked once more (T-062). When the model returns a found answer
   with no [n] citation, `LocalLLM.answer()` asks again with a stricter instruction to cite. The
   second answer is kept only if it cites at least one source and every [n] in it was in the
