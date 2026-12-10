@@ -39,7 +39,9 @@ def test_ask_in_empty_folder():
     with tempfile.TemporaryDirectory() as d:
         before = set(os.listdir(d))
         res = _run(["python", "-m", "upii.cli", "ask", "hello"], cwd=d)
+        assert res.returncode == 0
         assert EXPECTED in res.stdout or EXPECTED in res.stderr
+        assert "--data-dir" not in res.stdout and "--data-dir" not in res.stderr
         assert not _has_store_files(d), (
             f"upii ask created store files: {[f for f in os.listdir(d) if f not in before]}"
         )
@@ -49,7 +51,9 @@ def test_search_in_empty_folder():
     with tempfile.TemporaryDirectory() as d:
         before = set(os.listdir(d))
         res = _run(["python", "-m", "upii.cli", "search", "hello"], cwd=d)
+        assert res.returncode == 0
         assert EXPECTED in res.stdout or EXPECTED in res.stderr
+        assert "--data-dir" not in res.stdout and "--data-dir" not in res.stderr
         assert not _has_store_files(d), (
             f"upii search created store files: {[f for f in os.listdir(d) if f not in before]}"
         )
@@ -64,7 +68,5 @@ def test_ingest_still_creates_store():
             f.write("This is a test document for memory ingestion.")
 
         res = _run(["python", "-m", "upii.cli", "ingest", test_file], cwd=d)
-        # Even if the ingest fails (e.g., no embedding model), it should
-        # attempt to init the DB. We check that upii.db is created or at least
-        # that nothing breaks catastrophically.
-        assert os.path.exists(os.path.join(d, "upii.db")) or res.returncode != 2
+        assert res.returncode == 0
+        assert os.path.exists(os.path.join(d, "upii.db"))
