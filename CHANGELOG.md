@@ -14,6 +14,10 @@ Versions remain `0.x` until signed installers ship as `v1.0.0`.
 
 ## [Unreleased]
 
+### Fixed
+
+- `upii ask` / `upii search` no longer create a store in an empty folder. A check at the CLI entry point now returns early with a clear message when `upii.db` is absent, instead of letting `SearchEngine()` and `LocalVectorStore()` create files as a side effect (T-053).
+
 ### Added
 
 - Tokens and latency per answer (T-005). Every answer that calls the model reports `usage`:
