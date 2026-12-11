@@ -25,6 +25,18 @@ Versions remain `0.x` until signed installers ship as `v1.0.0`.
 
 ### Changed
 
+- README brought in line with current behaviour (T-067). The opening example and Quickstart use the
+  sample corpus in `demo_dataset/`, with output copied from a real `upii ask` run ("Answered by",
+  token line, "Sources used" with file and passage). "Every answer is cited" is reworded: sources are
+  listed when the answer cites them, otherwise the closest passage is shown and labelled as not
+  cited, and a not-found answer is never filled from general knowledge. The retrieval figure is
+  removed; the link to `eval/README.md` stays so it can be reproduced. Install from source comes
+  first (real clone URL, `python3.12`), with a note that the PyPI release is older. New: a real
+  `## Status` heading (the `#status` links were broken), an MCP server section linking
+  `docs/mcp_setup.md`, overlay Escape / `--debug` / on-device answer line, and a link to
+  `docs/demo_runbook.md`. The device wording now says the corpus stays local unless a remote
+  answer model is chosen; the hash claim drops its percentage; the no-Ollama fallback is
+  described as a labelled mock; the comparison table keeps only the UPII column.
 - A model that declines in its own words and then confirms with `NOT_FOUND` is reported as not
   found (T-063). When the single re-ask for an uncited answer (T-062) replies with the
   `NOT_FOUND` token, or an uncited `NOT FOUND` / `NOT-FOUND` / `NOTFOUND`, the answer is now

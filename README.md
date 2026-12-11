@@ -1,82 +1,118 @@
 # UPII — your memory, on your machine
 
-**Local-first memory for AI. Ingest your notes and documents, ask questions, get answers with citations — and no byte of your corpus ever leaves your device.**
+**Local-first memory for AI. Ingest your notes and documents, ask questions, and get answers that cite their sources. Your corpus stays on your device unless you choose a remote answer model.**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python 3.10–3.12](https://img.shields.io/badge/python-3.10%E2%80%933.12-blue.svg)](https://www.python.org/downloads/)
 
+A real run on the sample corpus in `demo_dataset/` (notes from an invented company), with a local model:
+
 ```
-$ upii ask "What did we agree with ICEYE on resolution and latency?"
+$ upii ask "What did we agree with Marrowbank on alerts and reports?"
+Asking: What did we agree with Marrowbank on alerts and reports?
 
-  Answer: You agreed on 0.5 m resolution imagery with a 6-hour delivery
-  SLA, with latency relaxed to 12 hours during the pilot phase.
+Answer:
+Based on our call with Marrowbank [1]:
 
-  Sources:
-    [1] meetings/2026-03-14_iceye_sync.md   (chunk a3f2c9)
-    [2] contracts/iceye_pilot_terms.md      (chunk 77d01b)
+- Alerts: Tomas will move their alerts to the priority SMS route this week to resolve the late-night
+batching delays.
+- Reports: We agreed to provide per-clinic weekly PDF reports. This is scheduled for the Wrenfield 
+3.3 roadmap, and Grace Liu will confirm the release date.
+
+Answered by: qwen3.6:35b-a3b-mtp-q4_K_M (ollama, local)
+Tokens: 1119 in, 1071 out · 22.9 s
+
+Sources used:
+[1] demo_dataset/meetings/2025-09-15_customer_call_marrowbank.md
+    # Customer Call: Marrowbank Clinics Date: 2025-09-15 Attendees: Grace Liu, Tomas Rivera 
+(Support), and the Marrowbank operations lead ## Context Marrowbank Clinics runs 42 clinics and uses
+about 600 Kestrin hubs to monitor fridge temperatu…
 ```
 
-<!-- TODO: replace with demo.gif — 15s: ingest a folder, ask, cited answer, unplug wifi, ask again -->
+The wording of an answer varies from run to run; the sources come from your files.
 
-> **Status:** early preview. The core capture, retrieval and ambient stack works
-> and is tested, but interfaces are still moving.
->
-> **Known gaps — worth knowing before you judge the claims above:**
-> - **The relational retrieval signal is off by default.** Ingestion now populates
->   a local knowledge graph (people/orgs/projects) and `upii knowledge --graph`
->   renders it, but on the retrieval eval, letting the relational signal re-rank is
->   not yet net-positive (it can boost a chunk that merely *mentions* a query entity
->   over a better semantic match), so its fusion weight defaults to 0. Retrieval
->   today is effectively semantic + (recency-weighted) temporal; raise the signal
->   per query with `upii ask --w-relational`. Tuning it to help is ongoing.
+## Status
+
+Early preview. The core capture, retrieval and ambient stack works and is tested, but
+interfaces are still moving.
+
+**Known gaps — worth knowing before you judge the claims below:**
+- **The relational retrieval signal is off by default.** Ingestion populates a local
+  knowledge graph (people/orgs/projects) and `upii knowledge --graph` renders it, but on
+  the retrieval eval, letting the relational signal re-rank is not yet net-positive (it can
+  boost a chunk that merely *mentions* a query entity over a better semantic match), so its
+  fusion weight defaults to 0. Raise it per query with `upii ask --w-relational`.
 
 ## Why UPII
 
 Most RAG and "second brain" tools upload your corpus to someone else's cloud and rent your own memory back to you. UPII inverts that:
 
-- **100% local.** Embeddings ([sentence-transformers](https://www.sbert.net/) MiniLM), vector store ([LanceDB](https://lancedb.com/)), metadata (SQLite), and reasoning ([Ollama](https://ollama.com)) all run on-device. A remote LLM (Gemini) is optional, off by default, and used only when you set `llm_provider: remote`.
-- **Every answer is cited.** Answers are attributed to source chunks by content-addressed ID. Retrieval is verifiable, not just plausible.
-- **Deterministic, reproducible memory.** Chunk IDs are a pure function of content + config. Re-ingesting the same corpus reproduces 100% of chunk hashes — validated by tests and benchmarks. Citations stay stable across re-indexes; re-embedding is cache-safe.
-- **More than cosine similarity.** The Context Rehydrator is built to fuse three signals — semantic (vectors), temporal ("what was I working on last week"), and relational (a local knowledge graph of people, projects, orgs, populated on ingest) — into one ranked context window, with per-signal contributions visible via `upii ask --debug`. Measured, not asserted: **Recall@10 = 0.958** on a committed labelled set ([reproduce it](eval/README.md)). The relational signal is live but weight-0 by default until it's tuned to help (see [Status](#status)); the score above is from semantic + temporal.
+- **Local by default.** Embeddings ([sentence-transformers](https://www.sbert.net/) MiniLM), vector store ([LanceDB](https://lancedb.com/)), metadata (SQLite), and reasoning ([Ollama](https://ollama.com)) run on-device. A remote LLM (Gemini) is optional, off by default, and used only when you set `llm_provider: remote`; the passages retrieved for a question are then sent to it.
+- **Answers show their sources.** When the answer cites passages, `upii ask` lists them under *Sources used* with the file and the passage. When the model answers without citing anything, UPII shows the closest passage instead, labelled *Closest passage (not cited by the model)*, and never invents a citation. When nothing in memory answers the question, UPII says *Not found in your memory* rather than answering from general knowledge.
+- **Deterministic, reproducible memory.** Chunk IDs are a pure function of content + config. Re-ingesting the same corpus reproduces the same chunk hashes (`tests/test_chunk_determinism.py`). Citations stay stable across re-indexes; re-embedding is cache-safe.
+- **More than cosine similarity.** The Context Rehydrator is built to fuse three signals — semantic (vectors), temporal ("what was I working on last week"), and relational (a local knowledge graph of people, projects, orgs, populated on ingest) — into one ranked context window, with per-signal contributions visible via `upii ask --debug`. Retrieval is measured on a committed labelled set; [eval/README.md](eval/README.md) shows how to reproduce it with one command. The relational signal is weight-0 by default (see [Status](#status)).
 - **Consent-gated ambient capture.** A filesystem watcher keeps memory current, but sources are explicitly enabled and ambient events pass through an approval inbox before entering durable memory.
-- **Graceful degradation.** No GPU, no API key, no internet? Retrieval still works and the system still answers.
+- **Graceful degradation.** No GPU, no API key, no internet? Retrieval still works. Without Ollama, `upii ask` returns a deterministic mock answer that is labelled as simulated.
 
 ## Quickstart
 
 Requires Python 3.10–3.12.
 
-```bash
-pip install upii            # or: pipx install upii
-
-upii doctor                 # verify the local stack (db, vectors, model, disk)
-upii ingest ./notes --recursive
-upii search "satellite latency"
-upii ask "What did we agree with ICEYE on resolution and latency?"
-```
-
-First run downloads the embedding model (`all-MiniLM-L6-v2`, ~90 MB) — the only download UPII ever needs. Once it is cached, UPII sets `HF_HUB_OFFLINE=1` and `TRANSFORMERS_OFFLINE=1` for itself, so it never waits on a Hugging Face check and works with no network. To let it check for model updates, set `HF_HUB_OFFLINE=0` (any value you set yourself is left alone). For local reasoning, install [Ollama](https://ollama.com) and `ollama pull llama3.2`; without it, UPII falls back to retrieval + a deterministic mock, so it always responds.
-
-### From source
+### From source (recommended)
 
 ```bash
-git clone https://github.com/<you>/upii && cd upii
-python3 -m venv venv && source venv/bin/activate   # Windows: venv\Scripts\activate
+git clone https://github.com/maddymaster/UPII && cd UPII
+python3.12 -m venv venv && source venv/bin/activate   # Windows: venv\Scripts\activate
 pip install -e ".[dev]"
 pytest tests/ -q
 ```
+
+Then try it on the sample corpus:
+
+```bash
+upii doctor                 # verify the local stack (db, vectors, model, disk)
+upii ingest demo_dataset --recursive
+upii search "Marrowbank alerts"
+upii ask "What did we agree with Marrowbank on alerts and reports?"
+```
+
+UPII reads and writes memory in the current folder, so run these from the folder you want to
+use as memory. [docs/demo_runbook.md](docs/demo_runbook.md) walks through a full demo of
+`upii ask` and the desktop overlay.
+
+### From PyPI
+
+```bash
+pip install upii            # or: pipx install upii
+```
+
+The PyPI release is older than this repository and lacks recent features described here (for
+example `upii overlay`, the token line and the closest-passage fallback). Install from source to
+get them.
+
+### Models
+
+First run downloads the embedding model (`all-MiniLM-L6-v2`) — the only download UPII ever needs. Once it is cached, UPII sets `HF_HUB_OFFLINE=1` and `TRANSFORMERS_OFFLINE=1` for itself, so it never waits on a Hugging Face check and works with no network. To let it check for model updates, set `HF_HUB_OFFLINE=0` (any value you set yourself is left alone). For local reasoning, install [Ollama](https://ollama.com) and `ollama pull llama3.2` (the default answer model); without it, UPII falls back to retrieval + a labelled mock answer, so it always responds.
+
+To use another local model, set it in `.upii_config.yaml` in your memory folder, for example
+`llm_model: qwen3.6:35b-a3b-mtp-q4_K_M` (the model in the example above). Larger local models
+tend to cite their sources more reliably.
 
 ## Usage
 
 ```bash
 upii ingest ./notes --recursive   # build memory from a directory (idempotent)
-upii search "satellite latency"   # semantic + attributed retrieval
-upii ask "…"                      # cited answer over your corpus
+upii search "Marrowbank alerts"   # semantic + attributed retrieval
+upii ask "…"                      # answer over your corpus, with its sources
 upii write "follow-up" --target email   # synthesize in your voice
 upii watch ./inbox                # ambient capture (consent-gated)
 upii inbox                        # approve/reject ambient captures
 upii knowledge --graph            # render the local knowledge graph to HTML
 upii sources list                 # manage enabled sources
 upii metrics show                 # observability
+upii overlay                      # desktop overlay (needs the overlay extra)
+upii mcp serve                    # MCP server on stdio (needs the mcp extra)
+upii serve                        # local HTTP API (needs the api extra)
 upii doctor                       # health check
 ```
 
@@ -94,9 +130,20 @@ llm_provider: local     # local (default, Ollama) | remote (Gemini; also needs G
 
 **Not found.** Answers only use passages whose cosine similarity to the question is at
 least `rag_min_similarity` (default `0.20`, in `.upii_config.yaml`). If none qualify,
-`upii ask` says *Not found in your memory* and no model is called; the model can also
-abstain when the passages don't contain the answer. Sources are listed only when the
-answer cites them. `python eval/run_abstention_eval.py` re-checks the threshold. Every answer says which model produced
+`upii ask` says so and no model is called:
+
+```
+$ upii ask "What is the capital of Australia?"
+Asking: What is the capital of Australia?
+
+Not found in your memory (no passage reached rag_min_similarity 0.20; no model was called)
+```
+
+The model is also told to abstain when the passages don't contain the answer; UPII then shows
+*Not found in your memory.* and lists no sources. A not-found answer is never filled in from the
+model's general knowledge. Sources are listed only when the answer cites them; an answer that
+cites nothing shows the closest passage, labelled as not cited.
+`python eval/run_abstention_eval.py` re-checks the threshold. Every answer says which model produced
 it: `upii ask` and `upii write` print `Answered by: …`, and the MCP server, overlay and HTTP API
 return a `model` field. `upii doctor` reports the configured provider.
 
@@ -108,11 +155,28 @@ folder you start it from. Optional extra:
 ```bash
 pip install "upii[overlay]"      # from source: pip install -e ".[overlay]"
 cd <your memory folder>
-upii overlay                      # Cmd+Shift+K shows or hides it
+upii overlay                      # Cmd+Shift+K (Ctrl+Shift+K elsewhere) shows or hides it
 ```
 
-On macOS the global hotkey needs your terminal app allowed in System Settings > Privacy &
-Security > Accessibility. Answers list only the sources they cite.
+Escape hides the window. On macOS the global hotkey needs your terminal app allowed in System
+Settings > Privacy & Security > Accessibility. Answers list only the sources they cite; an
+answer that cites nothing shows the closest passage, labelled as not cited. The answer line says
+"answered on this device" only when a local model on this machine produced the answer; a remote
+model is named as remote. `upii overlay --debug` turns on the web inspector (development only).
+
+### MCP server
+
+UPII includes a read-only [MCP](https://modelcontextprotocol.io) server, so MCP clients can search
+and ask your local memory. It runs on stdio and is off by default:
+
+```bash
+pip install "upii[mcp]"          # from source: pip install -e ".[mcp]"
+upii mcp enable                   # off by default; upii mcp disable turns it off
+upii mcp status                   # enabled state, per-tool scopes, exposure
+upii mcp serve                    # your MCP client starts this
+```
+
+[docs/mcp_setup.md](docs/mcp_setup.md) covers client setup and the tools it exposes.
 
 ### HTTP API
 
@@ -231,16 +295,16 @@ bench/memory/.venv/bin/python bench/memory/fetch.py                    # pinned 
 bench/memory/.venv/bin/python -m pytest bench/memory/tests -q          # offline tests
 ```
 
-## How UPII compares
+## At a glance
 
-| | UPII | Cloud RAG / memory APIs | Typical local RAG |
-|---|---|---|---|
-| Corpus stays on device | ✅ always | ❌ | ✅ |
-| Cited, chunk-level attribution | ✅ | varies | rarely |
-| Reproducible ingestion (stable hashes) | ✅ 100% | ❌ | ❌ |
-| Temporal + relational retrieval signals | ✅ both built; relational off by default ([status](#status)) | ❌ | ❌ cosine only |
-| Works fully offline | ✅ | ❌ | usually |
-| Consent-gated ambient capture | ✅ | ❌ | ❌ |
+| | UPII |
+|---|---|
+| Corpus stays on device | ✅ unless you choose a remote answer model |
+| Answers list the passages they cite | ✅ uncited answers show the closest passage, labelled |
+| Reproducible ingestion (stable hashes) | ✅ |
+| Temporal + relational retrieval signals | ✅ both built; relational off by default ([status](#status)) |
+| Works fully offline | ✅ with a local model |
+| Consent-gated ambient capture | ✅ |
 
 ## Contributing
 
