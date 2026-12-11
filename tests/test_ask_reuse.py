@@ -8,8 +8,11 @@ No network beyond 127.0.0.1; the embedding model and the answer model are stubbe
 import hashlib
 import json
 import os
+import signal
 import socket
 import stat
+import subprocess
+import sys
 import threading
 import time
 from dataclasses import fields
@@ -100,6 +103,49 @@ def test_fingerprint_never_contains_the_gemini_key(memory, monkeypatch):
     a = cli._config_fingerprint()
     monkeypatch.setattr(config, "gemini_api_key", "other-secret")
     assert cli._config_fingerprint() == a  # only "a key is set" counts
+
+
+posix_only = pytest.mark.skipif(os.name == "nt", reason="POSIX file modes, symlinks and signals")
+
+
+@posix_only
+@pytest.mark.parametrize("plant", ["stale_tmp", "symlink_tmp", "stale_final"])
+def test_serve_file_is_0600_whatever_was_planted(memory, tmp_path_factory, plant):
+    """A file or symlink at the old predictable tmp name, or an existing 0644 discovery
+    file, must not change where the file is written or its mode."""
+    victim = tmp_path_factory.mktemp("elsewhere") / "victim"
+    victim.write_text("keep")
+    old_tmp = memory / f"{cli.SERVE_FILE}.{os.getpid()}.tmp"
+    if plant == "stale_tmp":
+        old_tmp.write_text("stale")
+        old_tmp.chmod(0o644)
+    elif plant == "symlink_tmp":
+        old_tmp.symlink_to(victim)
+    else:
+        (memory / cli.SERVE_FILE).write_text("{}")
+        (memory / cli.SERVE_FILE).chmod(0o644)
+    before = sorted(p.name for p in memory.iterdir())
+    old_umask = os.umask(0)
+    try:
+        _serve_file(memory)
+    finally:
+        os.umask(old_umask)
+    path = memory / cli.SERVE_FILE
+    assert not path.is_symlink()
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert json.loads(path.read_text())["instance"] == INSTANCE
+    assert victim.read_text() == "keep"
+    assert sorted(p.name for p in memory.iterdir()) == sorted(set(before) | {cli.SERVE_FILE})
+
+
+def test_serve_file_tmp_is_removed_when_writing_fails(memory, monkeypatch):
+    def boom(*a, **k):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(json, "dump", boom)
+    with pytest.raises(OSError):
+        _serve_file(memory)
+    assert [p.name for p in memory.iterdir() if p.name.startswith(cli.SERVE_FILE)] == []
 
 
 # -- when ask may use the server ------------------------------------------------------
@@ -259,6 +305,27 @@ def test_generation_failed_is_reported_like_in_process(memory, monkeypatch):
     assert "Generation failed: model crashed" in out
 
 
+@pytest.mark.parametrize("pid", [0, -1])
+def test_non_positive_pid_is_never_alive(pid):
+    assert cli._pid_alive(pid) is False  # 0 and -1 address process groups
+
+
+@posix_only
+@pytest.mark.parametrize("pid", [10 ** 30, -(10 ** 30), 2 ** 63])
+def test_tampered_huge_pid_falls_back_to_in_process(memory, monkeypatch, pid):
+    assert cli._pid_alive(pid) is False  # OverflowError from os.kill is "not alive"
+    _serve_file(memory, pid=pid)
+    monkeypatch.setattr(cli, "_http_json", lambda *a: pytest.fail("must not connect"))
+    assert cli._find_running_server() is None
+    with patch("upii.analysis.search.SearchEngine") as engine:
+        engine.return_value.search.return_value = []
+        r = CliRunner().invoke(cli.app, ["ask", "How much for offsites?"])
+    assert r.exit_code == 0 and r.exception is None, r.output
+    out = " ".join(r.stdout.split())
+    assert engine.called and "Not found in your memory" in out
+    assert cli.REUSE_LINE not in out and cli.REUSE_FAILED_LINE not in out
+
+
 def test_server_failure_falls_back_to_in_process(memory, monkeypatch):
     monkeypatch.setattr(cli, "_find_running_server", lambda: BASE)
 
@@ -375,3 +442,57 @@ def test_end_to_end_same_output_as_in_process(memory, monkeypatch):
         server.should_exit = True
         thread.join(timeout=10)
         sock.close()
+
+
+# -- upii serve removes the discovery file when stopped by a signal -----------------------
+SERVE_CHILD = """
+import sys
+from upii.analysis.embeddings import Embedder
+Embedder.get_instance = classmethod(lambda cls: None)  # no model download in tests
+from upii import cli
+sys.argv = ["upii", "serve", "--port", sys.argv[1], "--data-dir", sys.argv[2]]
+cli.app()
+"""
+
+
+@posix_only
+@pytest.mark.parametrize("sig", ["SIGTERM", "SIGINT"])
+def test_serve_removes_discovery_file_on_signal(tmp_path, sig):
+    """uvicorn re-raises SIGTERM after its graceful shutdown, so `finally` never runs;
+    the file must still go. SIGINT keeps working as before."""
+    pytest.importorskip("fastapi")
+    pytest.importorskip("uvicorn")
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    env = dict(os.environ, OLLAMA_HOST="http://127.0.0.1:9", HF_HUB_OFFLINE="1")
+    for var in ("UPII_API_KEY", "UPII_ASK_REUSE"):
+        env.pop(var, None)
+    log = open(tmp_path / "serve.log", "wb")
+    folder = tmp_path / "memory"
+    proc = subprocess.Popen([sys.executable, "-c", SERVE_CHILD, str(port), str(folder)],
+                            cwd=tmp_path, env=env, stdout=log, stderr=subprocess.STDOUT)
+    try:
+        deadline = time.monotonic() + 120
+        listening = False
+        while time.monotonic() < deadline and proc.poll() is None:
+            if (folder / cli.SERVE_FILE).exists():
+                try:
+                    socket.create_connection(("127.0.0.1", port), timeout=0.5).close()
+                    listening = True
+                    break
+                except OSError:
+                    pass
+            time.sleep(0.1)
+        assert listening, (tmp_path / "serve.log").read_text(errors="replace")
+        assert json.loads((folder / cli.SERVE_FILE).read_text())["pid"] == proc.pid
+        proc.send_signal(getattr(signal, sig))
+        rc = proc.wait(timeout=30)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        log.close()
+    assert not (folder / cli.SERVE_FILE).exists(), (tmp_path / "serve.log").read_text(errors="replace")
+    if sig == "SIGTERM":
+        assert rc == -signal.SIGTERM  # still ends the way SIGTERM always did

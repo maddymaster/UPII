@@ -125,15 +125,26 @@ def _config_fingerprint() -> str:
 
 
 def _write_serve_file(folder: str, info: dict) -> str:
-    """Write the discovery file atomically, readable by this user only."""
+    """Write the discovery file atomically, readable by this user only.
+
+    The temporary file is new and randomly named (mkstemp: O_CREAT|O_EXCL, O_NOFOLLOW
+    where available, mode 0600), so a planted symlink or an existing file cannot
+    change where it is written or its mode. It is removed if anything fails."""
     import json
+    import tempfile
 
     path = os.path.join(folder, SERVE_FILE)
-    tmp = f"{path}.{os.getpid()}.tmp"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as fh:
-        json.dump(info, fh)
-    os.replace(tmp, path)
+    fd, tmp = tempfile.mkstemp(prefix=SERVE_FILE + ".", suffix=".tmp", dir=folder)
+    try:
+        with os.fdopen(fd, "w") as fh:
+            json.dump(info, fh)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
     return path
 
 
@@ -152,17 +163,50 @@ def _remove_serve_file(folder: str, instance: str) -> None:
 
 
 def _pid_alive(pid: int) -> bool:
+    if pid <= 0:  # 0 and negative pids address process groups, never one server
+        return False
     if os.name == "nt":  # no cheap check; the instance match on /health covers it
         return True
     try:
         os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
     except PermissionError:
         return True
-    except OSError:
+    except (OverflowError, ValueError, OSError):  # gone, or not a valid pid (tampered file)
         return False
     return True
+
+
+def _remove_serve_file_on_sigterm(folder: str, instance: str):
+    """Install a SIGTERM handler that removes the discovery file, then lets SIGTERM do
+    what it did before. Returns the previous handler (to restore), or None if not installed.
+
+    uvicorn shuts down gracefully on SIGTERM, restores the handler it found and raises
+    the signal again, so the process ends before `finally` blocks run. This handler is
+    the one it restores. SIGINT is left alone: it ends as KeyboardInterrupt, and the
+    `finally` in serve removes the file."""
+    import signal
+
+    sigterm = getattr(signal, "SIGTERM", None)
+    if sigterm is None:
+        return None
+    try:
+        previous = signal.getsignal(sigterm)
+    except (ValueError, OSError):
+        return None
+
+    def handler(signum, frame):
+        _remove_serve_file(folder, instance)
+        signal.signal(sigterm, previous if previous is not None else signal.SIG_DFL)
+        if callable(previous):
+            previous(signum, frame)
+        elif previous in (signal.SIG_DFL, None):
+            signal.raise_signal(signum)  # default action: end the process with SIGTERM
+
+    try:
+        signal.signal(sigterm, handler)
+    except (ValueError, OSError):  # not the main thread
+        return None
+    return previous
 
 
 def _loopback_base(bind: str, port: int) -> str:
@@ -462,6 +506,7 @@ def serve(
 
     instance = secrets.token_hex(16)
     app_ = create_app(allowed_hosts=extra_hosts, instance=instance)
+    previous_sigterm = _remove_serve_file_on_sigterm(root, instance)
     try:
         # Lets `upii ask` in this folder reuse this process (see _find_running_server).
         _write_serve_file(root, {
@@ -475,6 +520,9 @@ def serve(
         uvicorn.run(app_, host=host, port=port, log_level="info")
     finally:
         _remove_serve_file(root, instance)
+        if previous_sigterm is not None:
+            import signal
+            signal.signal(signal.SIGTERM, previous_sigterm)
 
 
 @app.command()
