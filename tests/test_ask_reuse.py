@@ -26,6 +26,8 @@ from upii.core.config import Config, config
 
 INSTANCE = "a" * 32
 BASE = "http://127.0.0.1:8799"
+# Source paths print with the platform separator (notes\budget.md on Windows), in-process too.
+BUDGET = os.path.join("notes", "budget.md")
 
 
 class FakeModel:
@@ -211,7 +213,7 @@ def test_cited_answer(memory, monkeypatch):
     assert "Answer: $20k is budgeted [1]." in out
     assert "Answered by: stub (ollama, local)" in out
     assert "Tokens: 120 in, 12 out · 1.5 s" in out
-    assert "Sources used: [1] notes/budget.md We are allocating $20k" in out
+    assert f"Sources used: [1] {BUDGET} We are allocating $20k" in out
 
 
 def test_uncited_answer_shows_closest_passage(memory, monkeypatch):
@@ -221,7 +223,7 @@ def test_uncited_answer_shows_closest_passage(memory, monkeypatch):
         (200, {"answer": None, "found": True, "model": None, "usage": None,
                "sources": [_src(1, path, "Top passage."), _src(2, path, "Second.")]})])
     assert bodies[1] == {"question": "How much for offsites?", "no_answer": True, "local_only": False}
-    assert f"{cli.UNCITED_LABEL}: notes/budget.md Top passage." in out
+    assert f"{cli.UNCITED_LABEL}: {BUDGET} Top passage." in out
     assert "Second." not in out and "Sources used" not in out
 
 
@@ -248,7 +250,7 @@ def test_no_answer_lists_retrieved_context(memory, monkeypatch):
         "answer": None, "found": True, "model": None, "usage": None,
         "sources": [_src(1, path, "First."), _src(2, path, "Second.")]})], ["--no-answer"])
     assert bodies[0]["no_answer"] is True
-    assert "Retrieved context (generation skipped): [1] notes/budget.md First. [2] notes/budget.md Second." in out
+    assert f"Retrieved context (generation skipped): [1] {BUDGET} First. [2] {BUDGET} Second." in out
 
 
 def test_generation_failed_is_reported_like_in_process(memory, monkeypatch):
@@ -367,7 +369,7 @@ def test_end_to_end_same_output_as_in_process(memory, monkeypatch):
             outputs[args] = here
         answered = " ".join(outputs[()].split())
         assert "Answer: $20k for offsites [1]." in answered
-        assert "Sources used: [1] notes/" in answered
+        assert f"Sources used: [1] {os.path.join('notes', '')}" in answered
         assert "Retrieved context (generation skipped):" in outputs[("--no-answer",)]
     finally:
         server.should_exit = True
