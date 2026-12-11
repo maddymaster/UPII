@@ -10,8 +10,10 @@ Search is upii's ``SearchEngine.search`` with the configured fusion weights.
 compare like for like with the other backends; pass a value to measure upii's
 abstention threshold as shipped.
 
-upii's config is a process-wide singleton, so users are handled one at a time:
-run this backend with ``--max-workers 1`` (the runner enforces it).
+upii's config is a process-wide singleton, so users are handled one at a time.
+``run.py`` goes through conversations sequentially and has no concurrency option, so
+nothing needs to be set; do not run several benchmark processes against this backend
+in one environment at the same time.
 """
 
 from __future__ import annotations

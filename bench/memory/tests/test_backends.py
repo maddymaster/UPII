@@ -382,3 +382,70 @@ def test_regrade_loads_scores_samples_and_estimates(tmp_path):
     assert len(lines) == 4 and lines[0][7].startswith("reviewer_verdict")
     est = regrade.estimate(rows, regrade.MEM0_PAPER_PROMPT, "gpt-4o-mini")
     assert est["calls"] == 6 and est["usd_est"] > 0
+
+
+# -- answerer URL and an unreachable model server ---------------------------------------------
+def _stub_harness_llm(monkeypatch):
+    """Stand in for the harness's LLMClient (the harness is not on the path in offline tests)."""
+    import types
+
+    class FakeClient:
+        def __init__(self, **kw):
+            self.model = kw["model"]
+            self._client = types.SimpleNamespace(
+                chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=None)))
+            self.generate = self.generate_structured = self.judge_yes_no = None
+
+    for name in ("benchmarks", "benchmarks.common"):
+        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    monkeypatch.setitem(sys.modules, "benchmarks.common.llm_client",
+                        types.SimpleNamespace(LLMClient=FakeClient))
+
+
+def _closed_local_url():
+    import socket
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    return f"http://127.0.0.1:{port}/v1"  # nothing listens here once the socket is closed
+
+
+def test_answerer_url_default_env_and_flag(monkeypatch):
+    import run as runner
+    monkeypatch.delenv(runner.ANSWERER_URL_ENV, raising=False)
+    assert runner.parse_args(["--name", "t"]).answerer_url == runner.DEFAULT_ANSWERER_URL
+    monkeypatch.setenv(runner.ANSWERER_URL_ENV, "http://127.0.0.1:9/v1")
+    assert runner.parse_args(["--name", "t"]).answerer_url == "http://127.0.0.1:9/v1"
+    flag = runner.parse_args(["--name", "t", "--answerer-url", "http://127.0.0.1:8/v1"])
+    assert flag.answerer_url == "http://127.0.0.1:8/v1"  # the flag wins over the environment
+
+
+def test_make_llm_unreachable_server_raises_one_line_error(monkeypatch):
+    pytest.importorskip("openai")
+    import run as runner
+    _stub_harness_llm(monkeypatch)
+    url = _closed_local_url()
+    with pytest.raises(runner.ModelUnreachable) as e:
+        runner.make_llm("some-model", url, thinking=False, role="answerer")
+    msg = str(e.value)
+    assert msg == (f"answerer not reachable at {url}; start a local OpenAI-compatible server "
+                   "or set --answerer-url")
+    assert "\n" not in msg
+
+
+def test_main_exits_cleanly_when_answerer_unreachable(monkeypatch, capsys):
+    pytest.importorskip("openai")
+    import run as runner
+    _stub_harness_llm(monkeypatch)
+    url = _closed_local_url()
+
+    async def fake_amain(args):  # the part of amain that builds the answerer, without the dataset
+        runner.make_llm(args.answerer_model, args.answerer_url, args.thinking, role="answerer")
+
+    monkeypatch.setattr(runner, "amain", fake_amain)
+    code = runner.main(["--name", "t", "--answerer-url", url])
+    err = capsys.readouterr().err
+    assert code != 0
+    assert err.strip() == (f"error: answerer not reachable at {url}; start a local "
+                           "OpenAI-compatible server or set --answerer-url")
+    assert "Traceback" not in err
