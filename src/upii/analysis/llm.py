@@ -1,10 +1,12 @@
 import ollama
 import json
+import os
 import re
 import time
 from dataclasses import dataclass, field
 import urllib.request
 import urllib.error
+from ipaddress import ip_address
 from typing import Dict, List, Optional, Tuple
 from upii.core.config import config
 from upii.core.types import Chunk
@@ -93,6 +95,7 @@ class LocalLLM:
         self.gemini_model = getattr(config, 'gemini_model', 'gemini-1.5-flash')
         self.is_mock = False
         self._gemini_usage: Optional[Dict] = None  # usageMetadata of the last Gemini reply
+        self._ollama_host: Optional[str] = None
 
         self.use_gemini = self.provider == "remote"
         if self.use_gemini and not (self.gemini_key and self.gemini_key not in ("", "YOUR_API_KEY")):
@@ -101,13 +104,66 @@ class LocalLLM:
         if not self.use_gemini:
             self._check_ollama_connection()
 
+    @staticmethod
+    def _resolve_ollama_host() -> str:
+        """The effective OLLAMA_HOST that the client library will connect to.
+
+        Returns the raw host value (no protocol), which may be empty when
+        ``OLLAMA_HOST`` is unset — in which case the ollama client defaults
+        to ``http://localhost:11434``.
+        """
+        return (os.environ.get("OLLAMA_HOST") or "").strip()
+
+    @staticmethod
+    def _is_loopback(host: str) -> bool:
+        """True when *host* resolves to a loopback or unspecified address."""
+        if not host or host.lower() == "localhost":
+            return True
+        # Handle bracketed IPv6 addresses like [::1] or [::1]:port
+        if host.startswith("["):
+            addr = host.lstrip("[").rsplit("]", 1)[0]  # "::1]:11434" → "::1"
+        elif ":" in host:
+            addr = host.rsplit(":", 1)[0]  # strip trailing port (IPv4)
+        else:
+            addr = host
+        try:
+            ip = ip_address(addr)
+            return ip.is_loopback or ip.is_unspecified
+        except ValueError:
+            return False
+
+    def _effective_ollama_host(self) -> str:
+        """Raw host string for Ollama, empty when unset.
+
+        When ``OLLAMA_HOST`` is unset the library defaults to localhost;
+        we return "localhost" so callers can detect that case uniformly.
+        """
+        if self._ollama_host is None:
+            raw = self._resolve_ollama_host()
+            self._ollama_host = ("localhost" if not raw else raw).strip()
+        return self._ollama_host
+
+    def _ollama_location(self) -> str:
+        """'local' for loopback Ollama, 'remote:<host>' otherwise."""
+        host = self._effective_ollama_host()
+        # Normalize the display host (add protocol if needed).
+        display = host
+        if display and "://" not in display:
+            display = f"http://{display}"
+        return "local" if self._is_loopback(host) else f"remote({display})"
+
     def model_info(self) -> Dict[str, str]:
-        """The model that answers (read after generating: Ollama can drop to mock mid-call)."""
+        """The model that answers (read after generating: Ollama can drop to mock mid-call).
+
+        Returns location "local" for any Ollama on a loopback address (localhost,
+        127.0.0.x, ::1) or when the host is unset (defaults to localhost). Returns
+        location "remote(<host>)" when OLLAMA_HOST points at another machine.
+        """
         if self.use_gemini:
             return {"name": self.gemini_model, "provider": "gemini", "location": "remote"}
         if self.is_mock:
-            return {"name": "mock", "provider": "mock", "location": "local"}
-        return {"name": self.model, "provider": "ollama", "location": "local"}
+            return {"name": "mock", "provider": "ollama", "location": "local"}
+        return {"name": self.model, "provider": "ollama", "location": self._ollama_location()}
 
     def model_label(self) -> str:
         """``"llama3.2 (ollama, local)"`` — for CLI output."""
