@@ -6,6 +6,7 @@ import time
 from dataclasses import dataclass, field
 import urllib.request
 import urllib.error
+from urllib.parse import urlsplit
 from ipaddress import ip_address
 from typing import Dict, List, Optional, Tuple
 from upii.core.config import config
@@ -13,6 +14,10 @@ from upii.core.types import Chunk
 from upii.core.errors import ModelError
 
 PROVIDERS = ("local", "remote")
+
+# Whether an unspecified OLLAMA_HOST (0.0.0.0, ::) is reported as "local". A client
+# connects to such an address on this machine. Set to False to report it as remote.
+_UNSPECIFIED_HOST_IS_LOCAL = True
 
 # The model's abstention signal, and the message shown in its place.
 NOT_FOUND_TOKEN = "NOT_FOUND"
@@ -115,22 +120,40 @@ class LocalLLM:
         return (os.environ.get("OLLAMA_HOST") or "").strip()
 
     @staticmethod
-    def _is_loopback(host: str) -> bool:
-        """True when *host* resolves to a loopback or unspecified address."""
-        if not host or host.lower() == "localhost":
-            return True
-        # Handle bracketed IPv6 addresses like [::1] or [::1]:port
-        if host.startswith("["):
-            addr = host.lstrip("[").rsplit("]", 1)[0]  # "::1]:11434" → "::1"
-        elif ":" in host:
-            addr = host.rsplit(":", 1)[0]  # strip trailing port (IPv4)
-        else:
-            addr = host
+    def _ollama_hostname(host: str) -> str:
+        """The machine name in an OLLAMA_HOST value, without scheme or port.
+
+        Parsed with ``urllib.parse.urlsplit``, as the overlay does. A bare IPv6
+        address such as ``::1`` is bracketed first so it parses as a host.
+        """
+        h = (host or "").strip()
+        if not h:
+            return ""
+        if "://" not in h:
+            # Bare IPv6 (two or more colons, not already bracketed).
+            if h.count(":") >= 2 and not h.startswith("["):
+                h = f"[{h}]"
+            h = "http://" + h
         try:
-            ip = ip_address(addr)
-            return ip.is_loopback or ip.is_unspecified
+            return urlsplit(h).hostname or ""
+        except ValueError:
+            return h.lower()
+
+    @staticmethod
+    def _is_loopback(host: str) -> bool:
+        """True when *host* points at this machine: unset, localhost, a loopback
+        address (127.0.0.0/8, ::1), or an unspecified address when
+        ``_UNSPECIFIED_HOST_IS_LOCAL`` is True. Accepts a scheme and a port."""
+        name = LocalLLM._ollama_hostname(host)
+        if not name or name == "localhost":
+            return True
+        try:
+            ip = ip_address(name)
         except ValueError:
             return False
+        if ip.is_loopback:
+            return True
+        return ip.is_unspecified and _UNSPECIFIED_HOST_IS_LOCAL
 
     def _effective_ollama_host(self) -> str:
         """Raw host string for Ollama, empty when unset.
@@ -144,7 +167,7 @@ class LocalLLM:
         return self._ollama_host
 
     def _ollama_location(self) -> str:
-        """'local' for loopback Ollama, 'remote:<host>' otherwise."""
+        """'local' for loopback Ollama, 'remote(<host>)' otherwise."""
         host = self._effective_ollama_host()
         # Normalize the display host (add protocol if needed).
         display = host
@@ -162,7 +185,7 @@ class LocalLLM:
         if self.use_gemini:
             return {"name": self.gemini_model, "provider": "gemini", "location": "remote"}
         if self.is_mock:
-            return {"name": "mock", "provider": "ollama", "location": "local"}
+            return {"name": "mock", "provider": "mock", "location": "local"}
         return {"name": self.model, "provider": "ollama", "location": self._ollama_location()}
 
     def model_label(self) -> str:
