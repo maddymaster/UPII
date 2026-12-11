@@ -9,7 +9,7 @@ Writes bench/memory/results/<name>/:
     REPORT.md     summary, settings, pins and model digests
     summary.json  the same, machine-readable
     raw/          per-question JSON from the harness
-None of it is committed: run output stays local until the G1 benchmark gate.
+None of it is committed (results/ is git-ignored).
 
 Examples:
     # full-history baseline, LoCoMo, all 10 conversations, local models
@@ -18,10 +18,11 @@ Examples:
     # one-conversation smoke test of another backend
     python bench/memory/run.py --benchmark locomo --backend vector --conversations 0 --max-questions 5 --name smoke-vector
 
-Models are reached through OpenAI-compatible endpoints. Local Ollama is the default
-(answerer on the Spark through an SSH tunnel, judge on this machine). For OpenAI,
-pass --answerer-url openai / --judge-url openai and set OPENAI_API_KEY; that sends
-the public benchmark text to OpenAI and costs money (a human gate: see METHOD.md).
+Models are reached through OpenAI-compatible endpoints. Local Ollama is the default.
+The answerer URL comes from --answerer-url or the UPII_BENCH_ANSWERER_URL environment
+variable; the judge URL from --judge-url. For OpenAI, pass --answerer-url openai /
+--judge-url openai and set OPENAI_API_KEY; that sends the public benchmark text to
+OpenAI and costs money (see METHOD.md).
 """
 
 from __future__ import annotations
@@ -50,16 +51,17 @@ if os.path.join(REPO, "src") not in sys.path:
 import fetch  # noqa: E402
 from backends import BACKENDS, make_backend  # noqa: E402
 
-# Local default (see METHOD.md): the answerer needs the long context (full history is up to
-# ~37k tokens), which the Spark serves (65536); the judge's prompts are short, so the Mac's 32768 is enough.
+# Local default (see METHOD.md): the answerer needs a long context (full-history prompts are long),
+# so serve it with a large enough context; the judge's prompts are short.
 DEFAULT_ANSWERER = "qwen3.6:35b-a3b-mtp-q4_K_M"
-DEFAULT_ANSWERER_URL = "http://127.0.0.1:11545/v1"  # ssh -f -N -L 127.0.0.1:11545:127.0.0.1:11434 spark
+DEFAULT_ANSWERER_URL = "http://127.0.0.1:11545/v1"
+ANSWERER_URL_ENV = "UPII_BENCH_ANSWERER_URL"  # overrides the default; --answerer-url overrides both
 DEFAULT_JUDGE = "qwen3.8:27b"
 DEFAULT_JUDGE_URL = "http://127.0.0.1:11434/v1"
 MEM0_LLM_URL = "http://127.0.0.1:11434/v1"  # mem0_oss fact extraction: this machine's Ollama
 OPENAI_URL = "https://api.openai.com/v1"
-# Conservative estimate for the context guard: measured 3.76 chars/token on full-history
-# LoCoMo prompts and 3.04 on upii chunk prompts (qwen3.8 tokenizer).
+# Conservative estimate for the context guard (characters per token; real ratios vary by
+# tokenizer and prompt, and are higher than this for most text).
 CHARS_PER_TOKEN = 3.0
 RESERVED_TOKENS = 4096  # the harness asks for up to 4096 output tokens
 UNLIMITED = 100_000  # "cutoff" that keeps every memory (full-history backend)
@@ -131,8 +133,8 @@ SPEND: "Spend | None" = None
 class AnswerTokens:
     """Prompt tokens of every answer call, as the answering model reported them.
 
-    Accuracy alone has little headroom (full history scores above 90% on this
-    harness), so every report gives the context each answer cost beside it. Kept in
+    Accuracy alone does not show what a backend costs, so every report gives the
+    context each answer cost beside it. Kept in
     ``answer_tokens.json`` so ``--resume`` keeps earlier questions.
     """
 
@@ -198,10 +200,13 @@ def model_info(url: str, model: str) -> dict:
     return info
 
 
-def make_llm(model: str, url: str, thinking: bool, record: "AnswerTokens | None" = None):
+def make_llm(model: str, url: str, thinking: bool, record: "AnswerTokens | None" = None,
+             role: str = "answerer"):
     """The harness's LLMClient, pointed at ``url``; thinking off unless asked for.
 
     With ``record``, the prompt tokens each call reports are kept (for the answerer).
+    ``role`` ("answerer" or "judge") only names the server in the error raised when it
+    cannot be reached.
     """
     from benchmarks.common.llm_client import LLMClient
 
@@ -256,15 +261,24 @@ def make_llm(model: str, url: str, thinking: bool, record: "AnswerTokens | None"
     if is_ollama(url):
         # Load the model once so /api/ps reports the context it is served with.
         import openai
-        openai.OpenAI(base_url=url, api_key="ollama").chat.completions.create(
-            model=model, messages=[{"role": "user", "content": "ok"}], max_tokens=1,
-            reasoning_effort="none")
+        try:
+            openai.OpenAI(base_url=url, api_key="ollama").chat.completions.create(
+                model=model, messages=[{"role": "user", "content": "ok"}], max_tokens=1,
+                reasoning_effort="none")
+        except openai.APIConnectionError as e:  # includes timeouts and refused connections
+            raise ModelUnreachable(
+                f"{role} not reachable at {url}; start a local OpenAI-compatible server "
+                f"or set --{role}-url") from e
         ctx = model_info(url, model).get("context_length")
     return strict(client, context_length=ctx)
 
 
 class ModelCallFailed(RuntimeError):
     """A model call failed after the harness's retries."""
+
+
+class ModelUnreachable(RuntimeError):
+    """The model server could not be reached at all (nothing is listening, or the host is down)."""
 
 
 def strict(client, context_length: int | None = None):
@@ -459,10 +473,7 @@ def write_report(out_dir: str, summary: dict) -> str:
     lines = [
         f"# Memory benchmark: {s['benchmark']} / {s['backend']} ({s['name']})",
         "",
-        "Internal. Do not publish or quote any number here without human approval (GATES.md).",
-        "",
-        "LoCoMo is CC BY-NC 4.0: LoCoMo results may appear in the public UPII repo only, never in",
-        "Smritium product, sales, investor or website material (METHOD.md, Licences)."
+        "LoCoMo is licensed CC BY-NC 4.0 (non-commercial use; see METHOD.md, Licences)."
         if s["benchmark"] == "locomo" else "Licence of this dataset: see METHOD.md, Licences.",
         "",
         f"Generated by `{s['command']}`.",
@@ -522,7 +533,8 @@ def parse_args(argv=None):
     ap.add_argument("--backend", choices=BACKENDS, default="full_history")
     ap.add_argument("--name", required=True, help="results folder name under bench/memory/results/")
     ap.add_argument("--answerer-model", default=DEFAULT_ANSWERER)
-    ap.add_argument("--answerer-url", default=DEFAULT_ANSWERER_URL, help="OpenAI-compatible /v1 URL, or 'openai'")
+    ap.add_argument("--answerer-url", default=os.environ.get(ANSWERER_URL_ENV) or DEFAULT_ANSWERER_URL,
+                    help=f"OpenAI-compatible /v1 URL, or 'openai' (default: ${ANSWERER_URL_ENV}, else {DEFAULT_ANSWERER_URL})")
     ap.add_argument("--judge-model", default=DEFAULT_JUDGE)
     ap.add_argument("--judge-url", default=DEFAULT_JUDGE_URL, help="OpenAI-compatible /v1 URL, or 'openai'")
     ap.add_argument("--thinking", action="store_true", help="leave Ollama model thinking on (default off)")
@@ -566,8 +578,9 @@ async def amain(args) -> dict:
         SPEND = Spend(os.path.join(out_dir, "spend.json"), args.max_spend_usd, args.untracked_spend_usd)
         print(f"spend guard on: cap ${args.max_spend_usd:.2f}; {SPEND.line()}", flush=True)
     answer_tokens = AnswerTokens(os.path.join(out_dir, "answer_tokens.json"))
-    answerer = make_llm(args.answerer_model, args.answerer_url, args.thinking, record=answer_tokens)
-    judge = make_llm(args.judge_model, args.judge_url, args.thinking)
+    answerer = make_llm(args.answerer_model, args.answerer_url, args.thinking, record=answer_tokens,
+                        role="answerer")
+    judge = make_llm(args.judge_model, args.judge_url, args.thinking, role="judge")
     kwargs = {}
     if args.backend == "mem0_oss":
         kwargs = {"llm_model": args.mem0_llm, "ollama_url": ollama_root(MEM0_LLM_URL)}
@@ -625,6 +638,9 @@ def main(argv=None) -> int:
     except BudgetExceeded as e:
         print(f"stopped: {e}. Saved questions are kept; spend is in spend.json.", file=sys.stderr)
         return 3
+    except ModelUnreachable as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 4
     except ModelCallFailed as e:
         print(f"stopped: {e}. Saved questions are kept; rerun the same command with --resume.",
               file=sys.stderr)

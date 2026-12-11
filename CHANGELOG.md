@@ -54,7 +54,7 @@ Versions remain `0.x` until signed installers ship as `v1.0.0`.
   are refused. Paid endpoints run under a spend guard (tokens priced at list prices, running estimate
   per question, stop at `--max-spend-usd`, default US$15). Every report gives the prompt tokens per
   answer beside accuracy. `regrade.py` re-grades saved answers with the Mem0 paper's original judge
-  prompt and draws fixed samples of gradings for hand-checking. Run output stays local (not committed) until the G1 benchmark gate. Own
+  prompt and draws fixed samples of gradings for hand-checking. Run output is not committed. Own
   venv and requirements; not an upii dependency. Method draft in `bench/memory/METHOD.md`; offline
   tests in `bench/memory/tests/`. README gains a short "Memory benchmark (draft)" section (no
   scores).

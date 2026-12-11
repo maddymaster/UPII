@@ -9,7 +9,7 @@ the saved answer are sent to the judge.
 
     # cost estimate only: no calls
     python bench/memory/regrade.py --run locomo-full-gpt4omini --estimate
-    # re-grade (paid endpoint: needs OPENAI_API_KEY and the human's approval)
+    # re-grade (paid endpoint: needs OPENAI_API_KEY and costs money)
     python bench/memory/regrade.py --run locomo-full-gpt4omini --judge-model gpt-4o-mini --judge-url openai
     # a fixed random sample of gradings as CSV, for hand-checking
     python bench/memory/regrade.py --run locomo-full-gpt4omini --sample 50 --seed 7 --sample-csv out.csv
@@ -59,7 +59,7 @@ MEM0_PAPER_PROMPT = load_prompt(MEM0_PAPER_PROMPT_FILE, MEM0_PAPER_PROMPT_SHA256
 
 PROMPTS = {"mem0-paper": (MEM0_PAPER_PROMPT, MEM0_PAPER_SOURCE)}
 
-# Measured on full-history LoCoMo prompts with gpt-4o-mini (METHOD.md); used for estimates only.
+# Rough characters-per-token for gpt-4o-mini prompts; used for cost estimates only.
 CHARS_PER_TOKEN_GPT = 4.16
 EST_OUTPUT_TOKENS = 60  # one-sentence reason plus {"label": ...}
 

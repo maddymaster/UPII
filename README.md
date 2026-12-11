@@ -220,10 +220,9 @@ backends: full history, plain vector search, Mem0 open source and upii. The harn
 are pinned by commit and SHA-256 (`bench/memory/HARNESS.lock`). By default the answer model and the
 judge model run locally in Ollama, so nothing leaves the machine.
 
-No scores are published yet. The method is a draft under review and the scores are not yet comparable
-to published figures; `bench/memory/METHOD.md` explains why. LoCoMo is licensed CC BY-NC 4.0, so its
-results will appear only in this repository. Every result will report tokens per answer alongside
-accuracy.
+Scores are not published in this repository. The method is a draft; `bench/memory/METHOD.md` explains
+what is measured and how it differs from the harness. LoCoMo is licensed CC BY-NC 4.0 (non-commercial
+use). Every run reports tokens per answer alongside accuracy.
 
 ```bash
 python3.12 -m venv bench/memory/.venv
