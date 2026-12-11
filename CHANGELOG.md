@@ -56,6 +56,18 @@ Versions remain `0.x` until signed installers ship as `v1.0.0`.
 
 ### Added
 
+- `upii ask` reuses a running `upii serve` for the same memory folder (T-055), so it does not load
+  the ML libraries again. `upii serve` writes `.upii_serve.json` (mode 0600) into the memory folder
+  with its pid, port, a random per-start `instance` and a fingerprint of its effective settings,
+  and removes it when stopped with Ctrl+C or SIGTERM (a `kill -9` leaves it behind; ask then
+  answers in-process). `upii ask` uses the server only when the pid is alive, the settings
+  fingerprint matches its own (config file, `UPII_LLM_PROVIDER`, `OLLAMA_HOST`, store paths), and
+  `GET /health` on 127.0.0.1 (or ::1) returns the same `instance` within 0.5 s. It only ever
+  connects over loopback. Output is the same as in-process, plus a dim "Using the running UPII
+  API" line. `--debug` and `--w-*` always answer in-process; if the server fails mid-answer, ask
+  says so and answers in-process. `UPII_ASK_REUSE=0` turns reuse off.
+- `GET /health` returns an additive `instance` field: the random per-start value of that
+  `upii serve` (null when the app is built without one). Nothing else in the API changes.
 - Tokens and latency per answer (T-005). Every answer that calls the model reports `usage`:
   `input_tokens`, `output_tokens`, `latency_ms`, `model` and `estimated`. Counts come from the model
   response (Ollama `prompt_eval_count` / `eval_count`, Gemini `usageMetadata`); when the response has

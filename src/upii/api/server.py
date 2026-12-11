@@ -157,8 +157,13 @@ def use_data_dir(path: str) -> str:
 
 
 # -- app ----------------------------------------------------------------------
-def create_app(allowed_hosts: Optional[List[str]] = None) -> FastAPI:
-    """Build the API. Security settings are read from the environment here, once."""
+def create_app(allowed_hosts: Optional[List[str]] = None, instance: Optional[str] = None) -> FastAPI:
+    """Build the API. Security settings are read from the environment here, once.
+
+    ``instance`` is the random per-start value ``upii serve`` also writes to the memory
+    folder's discovery file; /health returns it so ``upii ask`` can check that the process
+    on the port is the one serving its folder.
+    """
     api_key = os.environ.get("UPII_API_KEY") or None
     origins = _env_list("UPII_ALLOWED_ORIGINS")
     hosts = set(LOOPBACK_HOSTS + (allowed_hosts or []) + _env_list("UPII_ALLOWED_HOSTS"))
@@ -366,6 +371,7 @@ def create_app(allowed_hosts: Optional[List[str]] = None) -> FastAPI:
         return {
             "status": _overall([c["status"] for c in checks.values()]),
             "version": __version__,
+            "instance": instance,
             "checks": checks,
             "answer_model": {
                 # /ask uses "local" unless a request sends local_only=false, in which

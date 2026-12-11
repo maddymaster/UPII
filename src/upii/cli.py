@@ -81,6 +81,272 @@ def _excerpt(text, width: int = 240) -> str:
     return flat if len(flat) <= width else flat[: width - 1].rstrip() + "…"
 
 
+
+# -- reuse a running `upii serve` (upii ask) -----------------------------------
+# `upii serve` writes SERVE_FILE into the memory folder it serves; `upii ask` in that
+# folder sends the question to it over loopback instead of loading the ML stack again.
+# Any failed check means ask answers in-process, exactly as without a server.
+SERVE_FILE = ".upii_serve.json"
+REUSE_ENV = "UPII_ASK_REUSE"          # "0" turns reuse off
+HEALTH_TIMEOUT_S = 0.5
+ASK_TIMEOUT_S = 900                   # the model may take minutes on a large prompt
+REUSE_LINE = "Using the running UPII API"
+REUSE_FAILED_LINE = "Running UPII process did not answer; answering here instead."
+
+
+def _memory_folder() -> str:
+    return os.path.dirname(os.path.abspath(config.db_path))
+
+
+def _config_fingerprint() -> str:
+    """SHA-256 over the effective settings: every Config field (store paths absolute),
+    the effective OLLAMA_HOST and whether a Gemini key is set (never the key).
+
+    `upii serve` and `upii ask` compute it the same way; equal values mean the server
+    answers with the settings ask would use itself."""
+    import hashlib
+    import json
+    from dataclasses import fields
+
+    from upii.core.config import Config
+
+    values = {}
+    for f in fields(Config):
+        v = getattr(config, f.name)
+        if f.name in ("db_path", "vector_store_path", "staging_db_path"):
+            v = os.path.abspath(v)
+        elif f.name == "gemini_api_key":
+            v = bool(v)
+        values[f.name] = v
+    values["_ollama_host"] = (os.environ.get("OLLAMA_HOST") or "").strip()
+    values["_gemini_key_env"] = bool(os.environ.get("GEMINI_API_KEY"))
+    blob = json.dumps(values, sort_keys=True, default=str)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+def _write_serve_file(folder: str, info: dict) -> str:
+    """Write the discovery file atomically, readable by this user only.
+
+    The temporary file is new and randomly named (mkstemp: O_CREAT|O_EXCL, O_NOFOLLOW
+    where available, mode 0600), so a planted symlink or an existing file cannot
+    change where it is written or its mode. It is removed if anything fails."""
+    import json
+    import tempfile
+
+    path = os.path.join(folder, SERVE_FILE)
+    fd, tmp = tempfile.mkstemp(prefix=SERVE_FILE + ".", suffix=".tmp", dir=folder)
+    try:
+        with os.fdopen(fd, "w") as fh:
+            json.dump(info, fh)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+    return path
+
+
+def _remove_serve_file(folder: str, instance: str) -> None:
+    """Remove the discovery file only if it is still ours (another serve may have replaced it)."""
+    import json
+
+    path = os.path.join(folder, SERVE_FILE)
+    try:
+        with open(path) as fh:
+            if json.load(fh).get("instance") != instance:
+                return
+        os.remove(path)
+    except (OSError, ValueError, AttributeError):
+        pass
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:  # 0 and negative pids address process groups, never one server
+        return False
+    if os.name == "nt":  # no cheap check; the instance match on /health covers it
+        return True
+    try:
+        os.kill(pid, 0)
+    except PermissionError:
+        return True
+    except (OverflowError, ValueError, OSError):  # gone, or not a valid pid (tampered file)
+        return False
+    return True
+
+
+def _remove_serve_file_on_sigterm(folder: str, instance: str):
+    """Install a SIGTERM handler that removes the discovery file, then lets SIGTERM do
+    what it did before. Returns the previous handler (to restore), or None if not installed.
+
+    uvicorn shuts down gracefully on SIGTERM, restores the handler it found and raises
+    the signal again, so the process ends before `finally` blocks run. This handler is
+    the one it restores. SIGINT is left alone: it ends as KeyboardInterrupt, and the
+    `finally` in serve removes the file."""
+    import signal
+
+    sigterm = getattr(signal, "SIGTERM", None)
+    if sigterm is None:
+        return None
+    try:
+        previous = signal.getsignal(sigterm)
+    except (ValueError, OSError):
+        return None
+
+    def handler(signum, frame):
+        _remove_serve_file(folder, instance)
+        signal.signal(sigterm, previous if previous is not None else signal.SIG_DFL)
+        if callable(previous):
+            previous(signum, frame)
+        elif previous in (signal.SIG_DFL, None):
+            signal.raise_signal(signum)  # default action: end the process with SIGTERM
+
+    try:
+        signal.signal(sigterm, handler)
+    except (ValueError, OSError):  # not the main thread
+        return None
+    return previous
+
+
+def _loopback_base(bind: str, port: int) -> str:
+    """Only ever loopback: [::1] for a server bound to ::1, else 127.0.0.1."""
+    host = "[::1]" if str(bind).strip("[]") == "::1" else "127.0.0.1"
+    return f"http://{host}:{port}"
+
+
+def _http_json(method: str, url: str, body: Optional[dict], timeout: float):
+    """(status, parsed JSON) for a loopback request; raises OSError on connection failure."""
+    import json
+    import urllib.error
+    import urllib.request
+
+    headers = {"Content-Type": "application/json"}
+    key = os.environ.get("UPII_API_KEY")
+    if key:
+        headers["X-API-Key"] = key
+    data = None if body is None else json.dumps(body).encode("utf-8")
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8") or "null")
+    except urllib.error.HTTPError as e:
+        try:
+            payload = json.loads(e.read().decode("utf-8") or "null")
+        except ValueError:
+            payload = None
+        return e.code, payload
+
+
+def _find_running_server() -> Optional[str]:
+    """Base URL of a `upii serve` for this memory folder with these settings, else None."""
+    import json
+
+    if os.environ.get(REUSE_ENV, "").strip() == "0":
+        return None
+    try:
+        with open(os.path.join(_memory_folder(), SERVE_FILE)) as fh:
+            info = json.load(fh)
+        pid, port, instance = int(info["pid"]), int(info["port"]), str(info["instance"])
+        bind, fingerprint = str(info.get("bind", "127.0.0.1")), info["config_fingerprint"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    if not (0 < port < 65536) or not instance or not _pid_alive(pid):
+        return None
+    if fingerprint != _config_fingerprint():
+        return None
+    base = _loopback_base(bind, port)
+    try:
+        status, health = _http_json("GET", base + "/health", None, HEALTH_TIMEOUT_S)
+    except Exception:
+        return None
+    if status != 200 or not isinstance(health, dict) or health.get("instance") != instance:
+        return None
+    return base
+
+
+class _ServerUnavailable(Exception):
+    """The running server could not answer; ask falls back to in-process."""
+
+
+def _ask_via_server(base: str, question: str, no_answer: bool) -> None:
+    """Ask the running server and print exactly what the in-process path prints.
+
+    Raises _ServerUnavailable when it cannot answer (nothing has been printed then)."""
+    from types import SimpleNamespace
+
+    def post(body: dict):
+        try:
+            status, data = _http_json("POST", base + "/ask", body, ASK_TIMEOUT_S)
+        except Exception as e:
+            raise _ServerUnavailable(str(e))
+        if status == 500 and isinstance(data, dict) and data.get("error") == "generation_failed":
+            return status, data
+        if status != 200 or not isinstance(data, dict):
+            raise _ServerUnavailable(f"HTTP {status}")
+        return status, data
+
+    if no_answer:
+        _, data = post({"question": question, "no_answer": True, "local_only": False})
+        sources = data.get("sources") or []
+        if not sources:
+            console.print("\n[yellow]No relevant context found.[/yellow]")
+            return
+        console.print("\n[bold]Retrieved context[/bold] [dim](generation skipped)[/dim]:")
+        for i, src in enumerate(sources):
+            console.print(f"\n[dim]\\[{i+1}][/dim] [blue]{escape(_api_source_label(src))}[/blue]")
+            console.print(f"[italic]{escape(_excerpt(src.get('passage')))}[/italic]")
+        return
+
+    with console.status("[bold green]Thinking...[/bold green]"):
+        status, data = post({"question": question, "no_answer": False, "local_only": False})
+    if status == 500:
+        detail = data.get("detail", "")
+        console.print(f"[red]Generation failed: {escape(detail.split(': ', 1)[-1])}[/red]")
+        return
+    model = data.get("model")
+    if not data.get("found") and model is None:
+        # No passage reached the threshold: the server called no model.
+        console.print(f"\n[yellow]Not found in your memory[/yellow] [dim](no passage reached "
+                      f"rag_min_similarity {config.rag_min_similarity:.2f}; no model was called)[/dim]")
+        return
+
+    console.print("\n[bold]Answer:[/bold]")
+    console.print(display_answer(data.get("answer")))
+    m = model or {}
+    console.print(f"\n[dim]Answered by: {m.get('name', '?')} ({m.get('provider', '?')}, "
+                  f"{m.get('location', '?')})[/dim]")
+    usage = data.get("usage")
+    usage_line = format_usage(SimpleNamespace(**usage)) if isinstance(usage, dict) else None
+    if usage_line:
+        console.print(f"[dim]{usage_line}[/dim]")
+
+    sources = data.get("sources") or []
+    if data.get("found") and sources:
+        console.print("\n[dim]Sources used:[/dim]")
+        for src in sources:
+            console.print(f"\\[{src.get('rank')}] {escape(_api_source_label(src))}")
+            console.print(f"    [dim]{escape(_excerpt(src.get('passage')))}[/dim]")
+    elif data.get("found"):
+        # Answered without citing: show the passage retrieval ranked first, as in-process
+        # does. The same retrieval with no_answer gives the same ranking.
+        try:
+            _, ctx = post({"question": question, "no_answer": True, "local_only": False})
+        except _ServerUnavailable:
+            return
+        ranked = ctx.get("sources") or []
+        if ranked:
+            src = ranked[0]
+            console.print(f"\n[dim]{UNCITED_LABEL}:[/dim]")
+            console.print(f"{escape(_api_source_label(src))}")
+            console.print(f"    [dim]{escape(_excerpt(src.get('passage')))}[/dim]")
+
+
+def _api_source_label(src: dict) -> str:
+    path = src.get("document_path")
+    return _display_path(path) if path else (src.get("document_hash") or "?")
+
+
 def _print_fusion_debug(results, weights: Optional[dict]) -> None:
     """Render the per-signal fusion breakdown for `upii ask --debug`.
 
@@ -233,7 +499,30 @@ def serve(
         # Load once up front: concurrent first requests would otherwise race to load it.
         from upii.analysis.embeddings import Embedder
         Embedder.get_instance()
-    uvicorn.run(create_app(allowed_hosts=extra_hosts), host=host, port=port, log_level="info")
+    import secrets
+    from datetime import datetime, timezone
+
+    from upii import __version__
+
+    instance = secrets.token_hex(16)
+    app_ = create_app(allowed_hosts=extra_hosts, instance=instance)
+    previous_sigterm = _remove_serve_file_on_sigterm(root, instance)
+    try:
+        # Lets `upii ask` in this folder reuse this process (see _find_running_server).
+        _write_serve_file(root, {
+            "pid": os.getpid(), "port": port, "bind": host, "instance": instance,
+            "version": __version__, "config_fingerprint": _config_fingerprint(),
+            "started_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        })
+    except OSError as e:
+        console.print(f"[dim]Could not write {SERVE_FILE} ({e}); upii ask will not reuse this server.[/dim]")
+    try:
+        uvicorn.run(app_, host=host, port=port, log_level="info")
+    finally:
+        _remove_serve_file(root, instance)
+        if previous_sigterm is not None:
+            import signal
+            signal.signal(signal.SIGTERM, previous_sigterm)
 
 
 @app.command()
@@ -377,11 +666,23 @@ def ask(
         console.print("  Run [bold]upii ingest <path>[/bold] to create one.")
         return
 
+    console.print(f"[bold magenta]Asking:[/bold magenta] {question}")
+
+    # A running `upii serve` for this folder answers without loading the ML stack here.
+    # --debug and weight overrides need the in-process path (/ask has neither).
+    if not debug and w_semantic is None and w_temporal is None and w_relational is None:
+        base = _find_running_server()
+        if base:
+            console.print(f"[dim]{REUSE_LINE} (port {base.rsplit(':', 1)[-1]}, this memory folder).[/dim]")
+            try:
+                _ask_via_server(base, question, no_answer)
+                return
+            except _ServerUnavailable:
+                console.print(f"[dim]{REUSE_FAILED_LINE}[/dim]")
+
     from upii.analysis.search import SearchEngine
     from upii.analysis.llm import LocalLLM
     from upii.core.types import RankedChunk
-
-    console.print(f"[bold magenta]Asking:[/bold magenta] {question}")
 
     # Per-call weight overrides (None -> fall back to config).
     weights = {"semantic": w_semantic, "temporal": w_temporal, "relational": w_relational}
