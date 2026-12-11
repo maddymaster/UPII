@@ -179,6 +179,101 @@ report your machine and the number you got.**
 
 ---
 
+## 9. Check the approval inbox (consent before memory)
+
+How a tester checks the approval inbox: files picked up by the watcher (ambient
+capture) are staged in `staging.db` and wait in the approval inbox. Nothing reaches
+durable memory until you approve it. This step puts two files in the inbox, approves
+one, rejects the other, and checks the audit log. It uses its own fresh memory folder,
+so it does not mix with the store from step 3.
+
+**1. A fresh memory folder with two files to capture:**
+```bash
+mkdir -p ~/upii-inbox-check/watched && cd ~/upii-inbox-check
+printf '# Lighthouse note\nThe Lighthouse project kickoff is on 14 March with the harbour team.\n' > watched/lighthouse.md
+printf '# Private scratch\nThe Driftwood password reminder must never reach memory.\n' > watched/driftwood.md
+```
+
+**2. Put them in the inbox:**
+```bash
+upii watch watched
+```
+Answer `y` to `Ambient Memory is disabled. Enable it?`. When you see
+`Starting watcher in background... (Ctrl+C to stop)`, wait a few seconds, then press
+Ctrl+C.
+**What you should see:** `Watcher stopped.` Then `ls` shows `features.yaml`,
+`staging.db` and `upii.log`, and **no `upii.db`**: nothing is in durable memory yet.
+
+**3. List the inbox:**
+```bash
+upii inbox
+```
+**What you should see:** `Ambient Inbox (Pending)` with two rows of type `created`,
+`lighthouse.md` and `driftwood.md`, each with an 8-character ID and a text preview.
+Note both IDs.
+
+**4. Check that nothing is in durable memory before approval:**
+```bash
+upii search "Lighthouse kickoff"
+```
+**What you should see:** `No UPII memory found in this folder.`
+
+**5. Approve the Lighthouse note** (use the ID of `lighthouse.md`):
+```bash
+upii inbox --approve <lighthouse-id>
+```
+**What you should see:** `Approving staged content: …/watched/lighthouse.md` and
+`Promoted to long-term memory (1 chunk(s))`.
+
+**6. Reject the Driftwood note** (use the ID of `driftwood.md`):
+```bash
+upii inbox --reject <driftwood-id>
+```
+**What you should see:** `Rejected driftwood.md (kept for audit, not in LTM).`
+
+**7. Check the outcome:**
+```bash
+upii inbox
+upii inbox --all
+upii search "Lighthouse kickoff"
+upii search "Driftwood password"
+```
+**What you should see:**
+- `upii inbox`: `Inbox empty.`
+- `upii inbox --all`: a Status column with `approved` for `lighthouse.md` and
+  `rejected` for `driftwood.md`. The rejected row is kept for the audit trail.
+- `upii search "Lighthouse kickoff"`: the Lighthouse note is the top result.
+- `upii search "Driftwood password"`: **no result contains Driftwood text**. Search
+  ranks whatever is in memory, so the Lighthouse note may still be listed; that is
+  expected.
+
+**8. Check the audit log:**
+```bash
+upii sources audit
+```
+**What you should see:** four rows, newest first: `inbox` / `reject` (driftwood),
+`inbox` / `approve` (lighthouse, with `"chunks": 1`), and two `filesystem` /
+`capture` rows (`"type": "created"`).
+
+**9. Check that decisions are final:**
+```bash
+upii inbox --approve <driftwood-id>
+upii inbox --reject <lighthouse-id>
+```
+**What you should see:** `Event … was rejected; not promoting.` and
+`Event … was already approved into LTM; refusing to reject.`
+
+**10. Clean up:**
+```bash
+cd ~ && rm -rf ~/upii-inbox-check
+```
+The watch setting is stored in that folder's `features.yaml`, so this removes it too.
+
+**What counts as a bug:** a file in durable memory before approval, a rejected file's
+text in search results, a missing audit row, or a decision that can be reversed.
+
+---
+
 ## What to report back
 
 For each of these, a one-liner is plenty:
@@ -189,7 +284,8 @@ For each of these, a one-liner is plenty:
 3. **Step 7:** the pytest summary line (e.g. `93 passed`) — and full output if
    anything failed.
 4. **Step 8 (if you ran it):** the numbers you got, and your machine.
-5. **Anything confusing** — unclear output, a command that did something
+5. **Step 9:** the `upii inbox --all` table, and whether each check matched.
+6. **Anything confusing** — unclear output, a command that did something
    surprising, wording in this guide that didn't match reality.
 
 The 👀-flagged items (empty knowledge graph, all-zero Relational column, mock LLM
