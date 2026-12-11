@@ -44,6 +44,15 @@ Versions remain `0.x` until signed installers ship as `v1.0.0`.
 
 ### Added
 
+- `bench/token_savings.py` (T-006): counts the prompt tokens an answer model receives for a fixed
+  question set over `demo_dataset/`, three ways through the same prompt template
+  (`LocalLLM._answer_prompt`): the whole corpus, the full documents behind UPII's retrieved
+  passages, and the passages `upii ask` sends. A not-found question sends nothing. Counter:
+  chars/4 by default (deterministic, no model), or `--tokens ollama --model NAME` for the local
+  model's own prompt count. Ingests into a temporary memory folder with default settings and
+  restores the caller's settings. One command: `python bench/token_savings.py`; the report goes to
+  `bench/results/` (gitignored) and prints the corpus size next to every ratio. No results are
+  committed. Tests in `tests/test_token_savings.py`.
 - Tokens and latency per answer (T-005). Every answer that calls the model reports `usage`:
   `input_tokens`, `output_tokens`, `latency_ms`, `model` and `estimated`. Counts come from the model
   response (Ollama `prompt_eval_count` / `eval_count`, Gemini `usageMetadata`); when the response has
