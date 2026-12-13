@@ -89,17 +89,39 @@ def all_chunk_ids(db):
     return ids
 
 
+def _store_disk(workdir: str, store_name: str) -> int:
+    """Return total disk usage of a LanceDB store directory in bytes."""
+    store_dir = os.path.join(workdir, store_name, "vectors")
+    if not os.path.isdir(store_dir):
+        return 0
+    return sum(
+        os.path.getsize(os.path.join(r, f))
+        for r, _, fs in os.walk(store_dir)
+        for f in fs
+        if os.path.isfile(os.path.join(r, f))
+    )
+
+
 def ingest_corpus(paths, db, vec, embedder, chunker, force=False):
     from upii.ingestion.loader import LocalLoader
-    from upii.ingestion.pipeline import ingest_document
+    from upii.ingestion.pipeline import ingest_documents
 
     loader = LocalLoader()
-    stats = {"ingested": 0, "updated": 0, "skipped": 0, "chunks": 0}
+    all_docs = []
     for p in paths:
         for doc in loader.load(p):
-            r = ingest_document(doc, db, vec, embedder, chunker, force=force)
-            stats[r.status] += 1
-            stats["chunks"] += r.n_chunks
+            doc.doc_path = p  # keep per-doc path for report
+            all_docs.append(doc)
+
+    if not all_docs:
+        return {"ingested": 0, "updated": 0, "skipped": 0, "chunks": 0}
+
+    results = ingest_documents(all_docs, db, vec, embedder, chunker, force=force)
+
+    stats = {"ingested": 0, "updated": 0, "skipped": 0, "chunks": 0}
+    for r in results:
+        stats[r.status] += 1
+        stats["chunks"] += r.n_chunks
     return stats
 
 
@@ -137,9 +159,19 @@ def main():
         embedder = FakeEmbedder()
         embed_label = "FakeEmbedder (deterministic, hash-only validation)"
 
+    # Refuse /tmp workdir so a large run does not fill the temp filesystem.
+    if args.workdir and os.path.realpath(args.workdir).startswith("/tmp"):
+        print("ERROR: --workdir must not be under /tmp for a large run. "
+              "Use --workdir ~/scale_runs/<name> instead.")
+        raise SystemExit(1)
+
     # Resolve symlinks (e.g. macOS /var -> /private/var) so paths match what the
     # loader stores (it resolves paths), keeping delete-by-path lookups correct.
-    tmp = os.path.realpath(args.workdir or tempfile.mkdtemp(prefix="upii_scale_"))
+    # Default workdir is under HOME, never /tmp.
+    _home = os.path.expanduser("~")
+    tmp = (os.path.realpath(args.workdir)
+           if args.workdir
+           else os.path.realpath(os.path.join(_home, "scale_runs", f"upii_scale_{time.monotonic_ns()}")))
     corpus = os.path.join(tmp, "corpus")
     checks = []
 
@@ -164,6 +196,14 @@ def main():
         print(f"\nPhase 1 ingest: {s1['ingested']} docs, {chunks_n} chunks in {t_ingest:.1f}s")
         check("vectors match chunks after ingest", vec_n == chunks_n, f"({vec_n} == {chunks_n})")
         check("docs ingested == corpus size", docs_n == args.docs, f"({docs_n} == {args.docs})")
+
+        # --- Phase 1b: run maintenance and report disk use -------------------------
+        maint = vec.run_maintenance(offline=True)
+        print(f"Phase 1b maintenance: versions {maint['versions_before']} → "
+              f"{maint['versions_after']}")
+        check("maintenance reduced version count", maint["versions_after"] <= maint["versions_before"],
+              f"({maint['versions_before']} → {maint['versions_after']})")
+        check("maintenance collapsed to a single version", maint["versions_after"] == 1)
 
         # --- Phase 2: re-ingest unchanged (dedup no-op) ------------------------------
         s2 = ingest_corpus(paths, db, vec, embedder, chunker)

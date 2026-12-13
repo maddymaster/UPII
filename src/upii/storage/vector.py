@@ -1,7 +1,7 @@
 import lancedb
 import pyarrow as pa
 from typing import List, Optional, Dict, Any
-from datetime import datetime
+from datetime import datetime, timedelta
 from upii.core.config import config
 from upii.core.types import Chunk
 from upii.core.errors import StorageError
@@ -163,3 +163,42 @@ class LocalVectorStore:
         return {
             "count": len(table)
         }
+
+    def run_maintenance(self, offline: bool = False) -> Dict[str, Any]:
+        """Run LanceDB table maintenance (compaction + old-version cleanup).
+
+        Removes dataset versions older than the current timestamp and compacts
+        small data files so that disk usage stays proportional to active data.
+
+        Args:
+            offline: When True, clears all old versions immediately
+                (``cleanup_older_than=timedelta(0)``). Use only for offline/batch
+                runs where no concurrent readers exist. Default: a 5-minute grace
+                period protects in-progress reads.
+
+        Returns ``{"versions_before": int, "versions_after": int, "error": str | None}``.
+        """
+        import logging
+
+        logger = logging.getLogger("upii.vector")
+        table = self._get_table()
+        if table is None:
+            return {"versions_before": 0, "versions_after": 0, "error": None}
+
+        try:
+            grace = timedelta(seconds=0) if offline else timedelta(minutes=5)
+            versions_before = table.list_versions().__len__()
+            table.optimize(cleanup_older_than=grace)
+            versions_after = table.list_versions().__len__()
+            return {
+                "versions_before": versions_before,
+                "versions_after": versions_after,
+                "error": None,
+            }
+        except Exception as exc:
+            logger.error("LanceDB maintenance failed: %s", exc)
+            return {
+                "versions_before": 0,
+                "versions_after": 0,
+                "error": str(exc),
+            }
