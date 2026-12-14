@@ -1,0 +1,35 @@
+BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//SynthOrg//UPPI Test Fixture//EN
+BEGIN:VEVENT
+DTSTART;TZID=America/New_York:20260115T090000
+DTEND:20260115T103000
+SUMMARY:Sprint Planning Q1
+DESCRIPTION:Review roadmap items and capacity for the new quarter.
+LOCATION:Room Aldi, 3rd floor
+ATTENDEE;CN=Ava Mills:mailto:ava.mills@synthcorp.example.com
+ATTENDEE;CN=Boris Nadeem:mailto:boris.nadeem@synthcorp.example.com
+ATTENDEE:mailto:carla.singh@synthcorp.example.com
+UID:evt-001@synthorg.example.com
+END:VEVENT
+BEGIN:VEVENT
+DTSTART;VALUE=DATE:20260201
+DTEND;VALUE=DATE:20260202
+SUMMARY:Team Offsite Workshop
+ATTENDEE;CN=Dana Ruiz:mailto:dana.ruiz@synthorg.example.com
+UID:evt-002@synthorg.example.com
+END:VEVENT
+BEGIN:VEVENT
+DTSTART:20260310T140000Z
+DTEND:20260310T150000Z
+SUMMARY:Quick Sync
+ATTACH;FMTTYPE=application/pdf:https://example.com/brief.pdf
+UID:evt-003@synthorg.example.com
+END:VEVENT
+BEGIN:VFREEBUSY
+FBTYPE:BUSY
+DTSTART:20260101T000000Z
+DTEND:20260102T000000Z
+UID:fb-001@synthorg.example.com
+END:VFREEBUSY
+END:VCALENDAR

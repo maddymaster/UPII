@@ -2,105 +2,235 @@ import os
 import re
 import datetime
 import uuid
-from typing import List, Dict, Generator
+from typing import List, Dict, Generator, Optional
 from upii.core.logger import logger
-from upii.storage.db import DB
+from upii.ambient.storage import StagingDB
+
+
+def _fold_join(text: str) -> str:
+    """RFC 5545 fold-join: remove CRLF + leading whitespace (space or tab).
+
+    The line continuation character in iCal is a CRLF followed by a single
+    whitespace — it must be *removed*, not replaced with a space.
+    """
+    return re.sub(r"\r?\n[ \t]+", "", text)
+
 
 class CalendarConnector:
     """
-    Parses .ics files and ingests metadata into LTM.
-    Focus: Title, Start, End, Participants.
+    Parses .ics files and extracts event metadata.
+    Keeps: SUMMARY, DTSTART, DTEND, ATTENDEE (plus UID and TZID as technical ids).
+    Drops: LOCATION, DESCRIPTION, ATTACH (no durable write of those fields).
+    Routes through StagingDB when *staging_mode* is True.
     """
-    
-    def __init__(self):
-        self.db = DB()
-        
+
+    def __init__(self, staging_mode: bool = False):
+        self._staging = StagingDB() if staging_mode else None
+        if self._staging is not None:
+            self._staging.init_db()
+
     def process_file(self, file_path: str) -> int:
         """Parses an ICS file and saves events. Returns count."""
         if not os.path.exists(file_path):
             logger.error(f"Calendar file not found: {file_path}")
             return 0
-            
+
         count = 0
         try:
-            with open(file_path, 'r', encoding='utf-8') as f:
+            with open(file_path, "r", encoding="utf-8") as f:
                 content = f.read()
-                
+
             events = self._parse_ics(content)
-            self.db.init_db()
-            
+
             for event in events:
-                event['source_file'] = os.path.basename(file_path)
-                self.db.add_calendar_event(event)
+                event["source_file"] = os.path.basename(file_path)
+                if self._staging is not None:
+                    self._route_to_staging(event, file_path)
+                else:
+                    from upii.storage.db import DB
+
+                    db = DB()
+                    db.init_db()
+                    db.add_calendar_event(event)
                 count += 1
-                
-            logger.info(f"Ingested {count} calendar events from {file_path}")
+
+            logger.info(f"Parsed {count} calendar events from {file_path}")
         except Exception as e:
             logger.error(f"Failed to process calendar {file_path}: {e}")
-            
+
         return count
+
+    def _route_to_staging(self, event: Dict, file_path: str) -> None:
+        """Write a parsed calendar event to the staging inbox instead of LTM."""
+        event_id = self._staging.add_event("created", file_path)
+        attendees_str = ", ".join(event.get("participants", []))
+        meta = {
+            "summary": event["title"],
+            "start_time": str(event["start_time"]),
+            "end_time": str(event["end_time"]) if event["end_time"] else "",
+            "attendees": attendees_str,
+            "ical_uid": event.get("ical_uid", ""),
+            "source_type": "calendar",
+        }
+        content = (
+            f"SUMMARY: {meta['summary']}\n"
+            f"DTSTART: {meta['start_time']}\n"
+            f"DTEND: {meta['end_time']}\n"
+            f"ATTENDEES: {meta['attendees']}"
+        )
+        content_hash = __import__("hashlib").sha256(
+            content.encode("utf-8")
+        ).hexdigest()
+        self._staging.add_staging_doc(
+            source_event_id=event_id,
+            file_path=file_path,
+            content=content,
+            content_hash=content_hash,
+            metadata=meta,
+        )
+
+    def parse_to_items(self, file_path: str) -> List[Dict]:
+        """Parse but don't write — returns list of item dicts for testing."""
+        if not os.path.exists(file_path):
+            logger.error(f"Calendar file not found: {file_path}")
+            return []
+        with open(file_path, "r", encoding="utf-8") as f:
+            content = f.read()
+        return self._parse_ics(content)
 
     def _parse_ics(self, content: str) -> List[Dict]:
         """
-        Robust-ish Regex parser for ICS. 
-        (Production would use `icalendar` lib, but we avoid deps here).
+        Robust ICS parser for Apple / Google / Outlook exports.
+        Keeps SUMMARY, DTSTART, DTEND, ATTENDEE.
+        Drops LOCATION, DESCRIPTION, ATTACH (and VFREEBUSY metadata).
+        Supports RFC 5545 line folding and TZID params.
         """
-        events = []
-        # Split by VEVENT
-        raw_events = re.findall(r'BEGIN:VEVENT(.*?)END:VEVENT', content, re.DOTALL)
-        
+        content = _fold_join(content)
+
+        events: List[Dict] = []
+        raw_events = re.findall(r"BEGIN:VEVENT(.*?)END:VEVENT", content, re.DOTALL)
+
         for raw in raw_events:
-            try:
-                # 1. Title (SUMMARY)
-                summary_match = re.search(r'SUMMARY:(.*)', raw)
-                title = summary_match.group(1).strip() if summary_match else "Untitled Event"
-                
-                # 2. Date (DTSTART/DTEND)
-                # Formats: 20230101T120000Z or ;TZID=...:2023...
-                dtstart_match = re.search(r'DTSTART.*?:(\d{8}T\d{6}Z|\d{8}T\d{6}|\d{8})', raw)
-                dtend_match = re.search(r'DTEND.*?:(\d{8}T\d{6}Z|\d{8}T\d{6}|\d{8})', raw)
-                
-                start_str = dtstart_match.group(1) if dtstart_match else None
-                end_str = dtend_match.group(1) if dtend_match else None
-                
-                if not start_str: continue # Skip if no time
-                
-                # Normalize Time
-                start_time = self._parse_ical_date(start_str)
-                end_time = self._parse_ical_date(end_str) if end_str else start_time
-                
-                # 3. Participants (ATTENDEE)
-                # ATTENDEE;CN="Alice Smith":mailto:alice@example.com
-                attendees = []
-                for line in raw.split('\n'):
-                    if line.startswith('ATTENDEE'):
-                        # Extract email or CN
-                        if 'mailto:' in line:
-                            email = line.split('mailto:')[-1].strip()
-                            attendees.append(email)
-                        elif 'CN=' in line:
-                            cn = line.split('CN=')[1].split(':')[0].replace('"','').strip()
-                            attendees.append(cn)
-                
-                events.append({
-                    "event_id": str(uuid.uuid4()),
-                    "title": title,
-                    "start_time": start_time,
-                    "end_time": end_time,
-                    "participants": attendees
-                })
-                
-            except Exception as e:
-                logger.warning(f"Failed to parse event: {e}")
-                
+            evt = self._extract_event(raw)
+            if evt and evt.get("start_time"):
+                events.append(evt)
+
+        # Skip VFREEBUSY blocks entirely — they carry no event title or date.
         return events
 
-    def _parse_ical_date(self, date_str: str) -> str:
-        """Converts ICS date/datetime to ISO8601 string."""
-        # YYYYMMDD
-        if len(date_str) == 8:
-            return f"{date_str[:4]}-{date_str[4:6]}-{date_str[6:]}T00:00:00"
-        
-        # YYYYMMDDTHHMMSS(Z)
-        clean = date_str.replace('Z', '')
-        return f"{clean[:4]}-{clean[4:6]}-{clean[6:8]}T{clean[9:11]}:{clean[11:13]}:{clean[13:]}"
+    @staticmethod
+    def _extract_event(raw: str) -> Optional[Dict]:
+        """Extract a single event dict from an unfolded VEVENT block."""
+        # SUMMARY (first occurrence wins).
+        summary_match = re.search(r"SUMMARY:(.*)", raw)
+        title = summary_match.group(1).strip() if summary_match else "Untitled Event"
+
+        # LOCATION, DESCRIPTION and ATTACH are never read, so they never reach
+        # staging or durable memory.
+
+        # DTSTART with optional TZID param.
+        start_info = CalendarConnector._parse_dt(raw, "DTSTART")
+        if not start_info:
+            return None
+        dtstart, tzid_start = start_info
+
+        # DTEND (default to dtstart).
+        end_info = CalendarConnector._parse_dt(raw, "DTEND")
+        dtend, tzid_end = (end_info or (dtstart, tzid_start))
+
+        # ATTENDEE — extract CN and/or mailto.
+        attendees: List[str] = []
+
+        # Reassemble original unfolded lines so the per-line parser below works.
+        unfolded_lines: List[str] = []
+        for line in raw.split("\n"):
+            if not line:
+                continue
+            # Known ICS property names signal a new logical line.
+            KNOWN_PROPS = (
+                "DTSTART", "DTEND", "SUMMARY", "DESCRIPTION", "LOCATION",
+                "ATTENDEE", "ORGANIZER", "UID", "CATEGORIES", "STATUS",
+                "TRANSP", "CREATED", "LAST-MODIFIED", "SEQ", "RRULE",
+                "RDATE", "EXDATE", "RELATIONSHIP", "RESOURCE",
+            )
+            if any(line.upper().startswith(prop) for prop in KNOWN_PROPS):
+                unfolded_lines.append(line)
+            elif unfolded_lines:
+                unfolded_lines[-1] += line.strip()
+
+        for line in unfolded_lines:
+            if not line.upper().startswith("ATTENDEE"):
+                continue
+            # Parse the ATTENDEE line which may be on one or multiple logical lines.
+            # Format: ATTENDEE;CN=Name:mailto:user@example.com
+            # Split params (before first colon) from value (after).
+            colon_idx = line.find(":")
+            params_str = line[:colon_idx] if colon_idx >= 0 else line
+            value = line[colon_idx + 1:].strip() if colon_idx >= 0 else ""
+
+            parts: Dict[str, str] = {}
+            for token in re.findall(r"([^=;,]+)=?([^,;]*)", params_str):
+                k = token[0].strip().upper()
+                v = token[1].strip().strip('"')
+                if k:
+                    parts[k] = v
+
+            mail = parts.get("MAILTO", "")
+            cn = parts.get("CN", "")
+            if not mail and value:
+                # Value might be a bare email like mailto:user@example.com
+                mail_match = re.search(r"mailto:(.+)", value, re.I)
+                if mail_match:
+                    mail = mail_match.group(1)
+
+            entry = f"mailto:{mail}" if mail else cn
+            if entry and entry not in attendees:
+                attendees.append(entry)
+
+        # iCalUID for idempotent re-ingest.
+        uid_match = re.search(r"UID:(.*)", raw)
+        ical_uid = uid_match.group(1).strip() if uid_match else ""
+
+        return {
+            "event_id": CalendarConnector._make_event_id(title, dtstart),
+            "ical_uid": ical_uid,
+            "title": title,
+            "start_time": dtstart,
+            "end_time": dtend if isinstance(dtend, str) else None,
+            "participants": attendees,
+            "tzid_start": tzid_start,
+            "tzid_end": tzid_end,
+        }
+
+    @staticmethod
+    def _make_event_id(title: str, start: str) -> str:
+        """Deterministic ID derived from content — no uuid.uuid4()."""
+        seed = f"{title}|{start}"
+        h = __import__("hashlib").sha256(seed.encode("utf-8")).hexdigest()[:16]
+        return f"ical-{h}"
+
+    @staticmethod
+    def _parse_dt(raw: str, key: str):
+        """Return (iso_string, tzid_or_None) for the first DT<key> occurrence."""
+        m = re.search(
+            rf"{key}((?:;[^\r\n]*)?):(\d{{8}}(?:T\d{{6}}Z?)?\d{{0,6}})", raw,
+        )
+        if not m:
+            return None, None
+
+        param_block = m.group(1)
+        tz_m = re.search(r"TZID=([^:\r\n]+)", param_block)
+        tzid = tz_m.group(1) if tz_m else None
+
+        return CalendarConnector._to_iso(m.group(2)), tzid
+
+    @staticmethod
+    def _to_iso(date_str: str) -> str:
+        """Convert YYYYMMDD[T]HHMMSS[Z] to ISO8601 string."""
+        if "T" in date_str:
+            clean = date_str.replace("Z", "")
+            return (
+                f"{clean[:4]}-{clean[4:6]}-{clean[6:8]}"
+                f"T{clean[9:11]}:{clean[11:13]}:{clean[13:]}"
+            )
+        return f"{date_str[:4]}-{date_str[4:6]}-{date_str[6:]}T00:00:00"
