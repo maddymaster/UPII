@@ -35,7 +35,18 @@ Versions remain `0.x` until signed installers ship as `v1.0.0`.
   tokens (up to 32 of `a-z 0-9 _ . -`); anything else (paths, emails, URLs, chunk ids) is dropped
   and the rejected text is not logged. Latencies that are NaN, infinite or negative are dropped.
   Nothing calls them yet; recording latency and errors in `upii search` / `upii ask` is a follow-up.
-
+- Typed API responses (T-056): every endpoint of the local HTTP API declares a response model
+  (`HealthResponse`, `IngestResponse`, `IngestAccepted` for the 202 background reply, `IngestJob`,
+  `InboxResponse`, `ApproveResponse`, `RejectResponse`, `SearchResponse`, `AskResponse` with
+  `Usage`, `SourcesResponse`, `AuditResponse`), so the OpenAPI schema now describes what each
+  endpoint returns instead of `{}`. Response bodies are unchanged: keys that are only sometimes
+  present stay absent, and the models refuse unknown keys. `docs/api.md` describes every field
+  and which ones can carry file paths, memory content or exception text. Tests check that each
+  endpoint's real response validates against its model and that the typed body equals the
+  handler's raw output. `/audit` `details` is typed as any JSON value, so a stored `null` or
+  list is returned as before. Every 422 is declared as the real error body
+  (`ErrorBody`: `error` and `detail`, both strings) instead of FastAPI's
+  `HTTPValidationError`; other error statuses are not declared yet.
 - `bench/token_savings.py` (T-006): counts the prompt tokens an answer model receives for a fixed
   question set over `demo_dataset/`, three ways through the same prompt template
   (`LocalLLM._answer_prompt`): the whole corpus, the full documents behind UPII's retrieved

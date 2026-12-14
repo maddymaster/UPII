@@ -30,13 +30,13 @@ import re
 import threading
 import uuid
 from datetime import datetime, timezone
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 from fastapi import Depends, FastAPI, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
@@ -75,6 +75,223 @@ class AskRequest(BaseModel):
     no_answer: bool = False
     local_only: bool = True
     debug: bool = False
+
+
+# -- response bodies ----------------------------------------------------------
+# One model per success body, matching what each handler returns. Routes use
+# response_model_exclude_unset=True, so a key a handler leaves out stays out of
+# the body; a field with a default below is one that is only sometimes present.
+# Unknown keys are refused (extra="forbid"): a handler that adds a key without
+# updating its model fails loudly instead of the key being dropped silently.
+class _Response(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class ErrorBody(_Response):
+    """Every error body. Declared in the contract for 422 only (for now)."""
+    error: str = Field(..., description="validation_error, or no_supported_files on /ingest")
+    detail: str = Field(..., description="Human-readable reason")
+
+
+# Our handlers turn every 422 into ErrorBody; declaring it here also stops FastAPI
+# from describing these 422s as its own HTTPValidationError.
+VALIDATION_422 = {422: {"model": ErrorBody,
+                        "description": "The request failed validation (or, on /ingest, "
+                                       "no supported files were found)"}}
+
+
+class Check(_Response):
+    status: str = Field(..., description="OK, READY, WARN or FAIL")
+    detail: str
+
+
+class LocalModel(_Response):
+    provider: str
+    name: str
+    status: Optional[str]
+
+
+class RemoteModel(_Response):
+    provider: str
+    name: str
+    key_configured: bool
+    enabled: bool
+
+
+class AnswerModel(_Response):
+    default: str
+    configured_provider: str
+    local: LocalModel
+    remote: RemoteModel
+
+
+class HealthResponse(_Response):
+    status: str
+    version: str
+    instance: Optional[str]
+    checks: Dict[str, Check]
+    answer_model: AnswerModel
+
+
+class IngestFile(_Response):
+    path: str
+    status: str = Field(..., description="ingested, updated, skipped or error")
+    document_hash: Optional[str]
+    chunks: int
+    removed_chunks: Optional[int] = Field(None, description="Only when status is updated")
+    error: Optional[str] = Field(None, description="Only when status is error")
+
+
+class IngestSummary(_Response):
+    ingested: int
+    updated: int
+    skipped: int
+    error: int
+
+
+class IngestResponse(_Response):
+    path: str
+    recursive: bool
+    summary: IngestSummary
+    files: List[IngestFile]
+
+
+class IngestAccepted(_Response):
+    job_id: str
+    status: str
+    status_url: str
+
+
+class JobProgress(_Response):
+    processed: int
+
+
+class JobError(_Response):
+    error: str
+    detail: str
+
+
+class IngestJob(_Response):
+    job_id: str
+    status: str = Field(..., description="running, done or failed")
+    path: str
+    recursive: bool
+    progress: JobProgress
+    started_at: str
+    result: Optional[IngestResponse] = Field(None, description="Only when status is done")
+    error: Optional[JobError] = Field(None, description="Only when status is failed")
+    finished_at: Optional[str] = Field(None, description="Only when the job has finished")
+
+
+class InboxItem(_Response):
+    id: str
+    path: str
+    type: str
+    hash: Optional[str]
+    time: Optional[str]
+    status: str
+
+
+class InboxResponse(_Response):
+    items: List[InboxItem]
+
+
+class ApproveResponse(_Response):
+    id: str
+    outcome: str
+    in_memory: bool
+    path: str
+    document_hash: Optional[str]
+    chunks: int
+
+
+class RejectResponse(_Response):
+    id: str
+    outcome: str
+    path: str
+
+
+class Scores(_Response):
+    semantic: float
+    temporal: float
+    relational: float
+    fused: float
+
+
+class SearchResult(_Response):
+    rank: int
+    text: str
+    document_path: Optional[str]
+    document_hash: Optional[str]
+    doc_id: str
+    chunk_hash: str
+    scores: Scores
+
+
+class SearchResponse(_Response):
+    weights: Dict[str, float]
+    results: List[SearchResult]
+
+
+class AskSource(_Response):
+    rank: int
+    document_path: Optional[str]
+    document_hash: Optional[str]
+    chunk_hash: str
+    passage: str
+    scores: Optional[Scores] = Field(None, description="Only with debug=true")
+    similarity: Optional[float] = Field(None, description="Only with debug=true")
+
+
+class ModelInfo(_Response):
+    name: str
+    provider: str
+    location: str
+
+
+class Usage(_Response):
+    """Counts, latency and model name of the model call(s); never prompt or answer text."""
+    input_tokens: int
+    output_tokens: int
+    latency_ms: int
+    model: str
+    estimated: bool
+
+
+class AskResponse(_Response):
+    answer: Optional[str]
+    found: bool
+    model: Optional[ModelInfo]
+    sources: List[AskSource]
+    usage: Optional[Usage]
+    detail: Optional[str] = Field(None, description="Only when no passage reached rag_min_similarity")
+
+
+class SourceDocument(_Response):
+    path: str
+    document_hash: str
+    source_type: str
+    ingestion_time: Optional[str]
+
+
+class SourcesResponse(_Response):
+    documents: List[SourceDocument]
+
+
+class AuditEntry(_Response):
+    id: str
+    timestamp: Optional[str]
+    source: str
+    action: str
+    # Any JSON value: the row's stored details as-is (normally an object, but a
+    # stored null, list or string is returned unchanged, as before the models).
+    details: Any
+
+
+class AuditResponse(_Response):
+    limit: int
+    offset: int
+    entries: List[AuditEntry]
 
 
 # -- helpers ------------------------------------------------------------------
@@ -363,7 +580,7 @@ def create_app(allowed_hosts: Optional[List[str]] = None, instance: Optional[str
                                    "files": len((update.get("result") or {}).get("files", []))})
 
     # -- endpoints --------------------------------------------------------
-    @app.get("/health", dependencies=auth)
+    @app.get("/health", dependencies=auth, response_model=HealthResponse, response_model_exclude_unset=True)
     def health():
         from upii.analysis.diagnostics import Doctor
 
@@ -386,7 +603,11 @@ def create_app(allowed_hosts: Optional[List[str]] = None, instance: Optional[str
             },
         }
 
-    @app.post("/ingest", dependencies=auth)
+    @app.post("/ingest", dependencies=auth, response_model=IngestResponse,
+              response_model_exclude_unset=True,
+              responses={202: {"model": IngestAccepted,
+                               "description": "background=true: the job was started"},
+                         **VALIDATION_422})
     def ingest(req: IngestRequest, request: Request):
         _note(request, query=req.path)
         root = os.path.abspath(os.path.expanduser(req.path))
@@ -408,7 +629,7 @@ def create_app(allowed_hosts: Optional[List[str]] = None, instance: Optional[str
         _note(request, query=req.path, results=len(body["files"]))
         return body
 
-    @app.get("/ingest/jobs/{job_id}", dependencies=auth)
+    @app.get("/ingest/jobs/{job_id}", dependencies=auth, response_model=IngestJob, response_model_exclude_unset=True, responses=VALIDATION_422)
     def ingest_job(job_id: str):
         with jobs_lock:
             job = jobs.get(job_id)
@@ -416,7 +637,7 @@ def create_app(allowed_hosts: Optional[List[str]] = None, instance: Optional[str
                 raise APIError(404, "job_not_found", f"No ingest job {job_id} (jobs are kept in memory until restart)")
             return json.loads(json.dumps(job))
 
-    @app.get("/inbox", dependencies=auth)
+    @app.get("/inbox", dependencies=auth, response_model=InboxResponse, response_model_exclude_unset=True)
     def inbox(request: Request):
         from upii.ambient.inbox import list_pending
 
@@ -436,7 +657,8 @@ def create_app(allowed_hosts: Optional[List[str]] = None, instance: Optional[str
             raise APIError(404, "event_not_found", f"No inbox event with id {event_id}")
         return stg, target
 
-    @app.post("/inbox/{event_id}/approve", dependencies=auth)
+    @app.post("/inbox/{event_id}/approve", dependencies=auth, response_model=ApproveResponse,
+              response_model_exclude_unset=True, responses=VALIDATION_422)
     def inbox_approve(event_id: str, request: Request):
         from upii.ambient import inbox as ops
 
@@ -454,7 +676,8 @@ def create_app(allowed_hosts: Optional[List[str]] = None, instance: Optional[str
             "chunks": res.chunks,
         }
 
-    @app.post("/inbox/{event_id}/reject", dependencies=auth)
+    @app.post("/inbox/{event_id}/reject", dependencies=auth, response_model=RejectResponse,
+              response_model_exclude_unset=True, responses=VALIDATION_422)
     def inbox_reject(event_id: str, request: Request):
         from upii.ambient import inbox as ops
 
@@ -465,7 +688,7 @@ def create_app(allowed_hosts: Optional[List[str]] = None, instance: Optional[str
                            "This capture is already in long-term memory; rejecting it would not remove it.")
         return {"id": event_id, "outcome": res.outcome, "path": target["file_path"]}
 
-    @app.post("/search", dependencies=auth)
+    @app.post("/search", dependencies=auth, response_model=SearchResponse, response_model_exclude_unset=True, responses=VALIDATION_422)
     def search(req: SearchRequest, request: Request):
         results = retrieve(req.query, req.limit)
         docs = document_index(results)
@@ -484,7 +707,7 @@ def create_app(allowed_hosts: Optional[List[str]] = None, instance: Optional[str
         _note(request, query=req.query, results=len(out))
         return {"weights": config.fusion_weights(), "results": out}
 
-    @app.post("/ask", dependencies=auth)
+    @app.post("/ask", dependencies=auth, response_model=AskResponse, response_model_exclude_unset=True, responses=VALIDATION_422)
     def ask(req: AskRequest, request: Request):
         _note(request, query=req.question)
         llm = None
@@ -550,7 +773,7 @@ def create_app(allowed_hosts: Optional[List[str]] = None, instance: Optional[str
         return {"answer": answer.text, "found": answer.found, "model": llm.model_info(), "sources": cited,
                 "usage": usage}
 
-    @app.get("/sources", dependencies=auth)
+    @app.get("/sources", dependencies=auth, response_model=SourcesResponse, response_model_exclude_unset=True)
     def sources(request: Request):
         from upii.storage.db import DB
 
@@ -571,7 +794,7 @@ def create_app(allowed_hosts: Optional[List[str]] = None, instance: Optional[str
         _note(request, results=len(documents))
         return {"documents": documents}
 
-    @app.get("/audit", dependencies=auth)
+    @app.get("/audit", dependencies=auth, response_model=AuditResponse, response_model_exclude_unset=True, responses=VALIDATION_422)
     def audit(request: Request, limit: int = Query(50, ge=1, le=500), offset: int = Query(0, ge=0)):
         entries = []
         for row in staging().get_audit_logs(limit=limit, offset=offset):
