@@ -12,18 +12,29 @@ on:
       - 'requirements.txt'
       - 'upii.spec'
       - 'pyproject.toml'
+      - 'scripts/build.sh'
+      - 'scripts/build.bat'
 
 jobs:
   build:
-    name: Build binaries
+    name: Build binary (${{ matrix.label }}-${{ matrix.arch }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest, ubuntu-latest]
+        include:
+          # Runner images are pinned (not *-latest) so a rebuild uses the same OS.
+          # macos-14 is Apple Silicon only; there is no Intel macOS build.
+          # ubuntu-22.04 (glibc 2.35) keeps the Linux binary runnable on older distributions.
+          - { os: macos-14,     label: macos,   arch: arm64,  ext: '' }
+          - { os: windows-2022, label: windows, arch: x86_64, ext: '.exe' }
+          - { os: ubuntu-22.04, label: linux,   arch: x86_64, ext: '' }
     defaults:
       run:
         shell: bash
+    env:
+      # Fixed hash seed: PyInstaller's guidance for repeatable builds.
+      PYTHONHASHSEED: '0'
 
     steps:
       - uses: actions/checkout@v4
@@ -32,6 +43,14 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'   # must satisfy requires-python (>=3.10,<3.13)
+
+      - name: Set build metadata
+        run: |
+          # Timestamps inside the build come from the commit, not the wall clock.
+          echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
+          ver=$(python -c "import tomllib; print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])")
+          echo "UPII_VERSION=$ver" >> "$GITHUB_ENV"
+          echo "ASSET=upii-$ver-${{ matrix.label }}-${{ matrix.arch }}" >> "$GITHUB_ENV"
 
       - name: Install dependencies
         # requirements.txt installs the package from pyproject.toml plus the build tools,
@@ -45,8 +64,7 @@ jobs:
 
       - name: Smoke-test the binary (upii doctor on a clean folder)
         run: |
-          bin="$PWD/dist/upii"
-          [ "$RUNNER_OS" = "Windows" ] && bin="$PWD/dist/upii.exe"
+          bin="$PWD/dist/upii${{ matrix.ext }}"
           work=$(mktemp -d)
           cd "$work"
           export HF_HOME="$work/hf" XDG_CACHE_HOME="$work/cache" SENTENCE_TRANSFORMERS_HOME="$work/st"
@@ -60,11 +78,43 @@ jobs:
             exit 1
           fi
 
-      - name: Upload Artifacts
+      - name: Name the binary, write checksum and build manifest
+        run: |
+          mkdir -p out
+          bin="$ASSET${{ matrix.ext }}"
+          cp "dist/upii${{ matrix.ext }}" "out/$bin"
+          python - "out/$bin" > "out/$ASSET.sha256" <<'EOF'
+          import hashlib, os, sys
+          p = sys.argv[1]
+          h = hashlib.sha256(open(p, "rb").read()).hexdigest()
+          print(f"{h}  {os.path.basename(p)}")
+          EOF
+          cat "out/$ASSET.sha256"
+          {
+            echo "asset: $bin"
+            echo "sha256: $(cut -d' ' -f1 "out/$ASSET.sha256")"
+            echo "upii_version: $UPII_VERSION"
+            echo "commit: $GITHUB_SHA"
+            echo "ref: $GITHUB_REF"
+            echo "workflow_run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID (attempt $GITHUB_RUN_ATTEMPT)"
+            echo "runner_os: $RUNNER_OS $RUNNER_ARCH"
+            echo "runner_image: ${ImageOS:-unknown} ${ImageVersion:-unknown}"
+            echo "python: $(python -c 'import sys; print(sys.version.split()[0])')"
+            echo "pyinstaller: $(pyinstaller --version)"
+            echo "SOURCE_DATE_EPOCH: $SOURCE_DATE_EPOCH"
+            echo "PYTHONHASHSEED: $PYTHONHASHSEED"
+            echo
+            echo "# pip freeze (exact versions in the build environment)"
+            pip freeze --all
+          } > "out/$ASSET-BUILD_MANIFEST.txt"
+          ls -l out
+
+      - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: upii-${{ runner.os }}
-          path: dist/upii*
+          name: upii-${{ matrix.label }}-${{ matrix.arch }}
+          path: out/*
+          if-no-files-found: error
 
   release:
     name: Create Release
@@ -77,17 +127,26 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Download Artifacts
+      - name: Download artifacts
         uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Combine checksums and check them
+        working-directory: dist
+        run: |
+          cat *.sha256 | sort -k2 > SHA256SUMS
+          rm -f *.sha256
+          cat SHA256SUMS
+          sha256sum -c SHA256SUMS
 
       - name: Create Release
         uses: softprops/action-gh-release@v2
         with:
+          fail_on_unmatched_files: true
           files: |
-            upii-macOS/upii
-            upii-Windows/upii.exe
-            upii-Linux/upii
+            dist/upii-*
+            dist/SHA256SUMS
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

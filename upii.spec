@@ -41,7 +41,8 @@ exe = EXE(
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
-    upx=True,
+    # No UPX: the runners do not ship it, and UPX-packed binaries break macOS code signing.
+    upx=False,
     upx_exclude=[],
     runtime_tmpdir=None,
     console=True,
