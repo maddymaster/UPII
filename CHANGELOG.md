@@ -25,6 +25,18 @@ Versions remain `0.x` until signed installers ship as `v1.0.0`.
 
 ### Changed
 
+- Release builds (T-027). `release.yml` builds on pinned runners (`macos-14` Apple Silicon,
+  `windows-2022`, `ubuntu-22.04`) with `PYTHONHASHSEED=0` and `SOURCE_DATE_EPOCH` set to the commit
+  time. Each binary is named `upii-<version>-<os>-<arch>[.exe]`, which fixes the macOS and Linux
+  binaries colliding as one `upii` release asset. Each job also writes a `.sha256` and a
+  `BUILD_MANIFEST.txt` (commit, runner image, Python and PyInstaller versions, `pip freeze --all`). A
+  tag push publishes the binaries, the manifests and one checked `SHA256SUMS`. Pull-request and
+  manual runs still stop after the build. `scripts/build.sh` and `scripts/build.bat` now build from
+  `upii.spec` instead of repeating its flags, and run `upii doctor` in a clean folder instead of
+  `--help`. `upii.spec` turns UPX off. `docs/packaging_and_release.md` covers the current pipeline,
+  checking downloads, what "reproducible" does and does not mean here, and the macOS (codesign,
+  notarytool) and Windows (signtool) signing steps, marked as manual. No signing runs in CI. There is
+  no Intel macOS build, and dependency versions are recorded but not locked.
 - README brought in line with current behaviour (T-067). The opening example and Quickstart use the
   sample corpus in `demo_dataset/`, with output copied from a real `upii ask` run ("Answered by",
   token line, "Sources used" with file and passage). "Every answer is cited" is reworded: sources are
