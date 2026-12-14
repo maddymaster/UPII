@@ -29,6 +29,12 @@ Versions remain `0.x` until signed installers ship as `v1.0.0`.
   writes to `upii.db`; where consent is enforced for calendars is still open.
 - Synthetic connector fixtures under `tests/fixtures/ambient/` (Apple/Google/Outlook-style `.ics`,
   `.mbox`, `.eml`) and connector tests (T-016).
+- Local usage metrics (T-037): `MetricsCollector.track_latency(action, ms)` and
+  `track_error(category)` store latency samples and error counts in upii.db (`metrics_latency`,
+  `metrics_errors`, created on first write). Action and category labels must be short lowercase
+  tokens (up to 32 of `a-z 0-9 _ . -`); anything else (paths, emails, URLs, chunk ids) is dropped
+  and the rejected text is not logged. Latencies that are NaN, infinite or negative are dropped.
+  Nothing calls them yet; recording latency and errors in `upii search` / `upii ask` is a follow-up.
 
 - `bench/token_savings.py` (T-006): counts the prompt tokens an answer model receives for a fixed
   question set over `demo_dataset/`, three ways through the same prompt template
@@ -112,6 +118,12 @@ Versions remain `0.x` until signed installers ship as `v1.0.0`.
   `ATTENDEE` with `CN` and `mailto`, and `VFREEBUSY` blocks skipped. Parsed events and staged content
   keep only `SUMMARY`, `DTSTART`, `DTEND` and `ATTENDEE` (plus the `UID` and `TZID` ids);
   `LOCATION`, `DESCRIPTION` and `ATTACH` are not kept.
+- `upii metrics export` (T-037) writes an anonymised summary `{"daily", "latency", "errors"}`:
+  daily rows carry only `date`, `queries`, `explicit_ingest`, `passive_ingest`, `total_docs` and
+  `db_size_mb`; latency is `{p50, p95, count}` per action; errors are counts per category. No
+  paths, query text, chunk ids or content. Previously it dumped the raw `daily_metrics` rows. In a
+  folder with no upii.db, `upii metrics export` now writes an empty summary instead of failing,
+  and does not create upii.db.
 
 - README brought in line with current behaviour (T-067). The opening example and Quickstart use the
   sample corpus in `demo_dataset/`, with output copied from a real `upii ask` run ("Answered by",
@@ -141,6 +153,16 @@ Versions remain `0.x` until signed installers ship as `v1.0.0`.
   answers, mock replies and provider errors (Gemini errors, connection failures) are not
   re-asked. When a re-ask runs, `usage` is the total of both calls. The switch is the module
   constant `REASK_UNCITED` (a config setting is a follow-up).
+
+### Removed
+
+- `MetricsCollector.export_all()` (T-037): replaced by `export_anonymized()`.
+- The headline-numbers index under `docs/`, and the README section listing planned work. `.gitignore` no longer
+  names internal files; it keeps neutral patterns only.
+
+- The `upii demo` command (`investor`, `customer`, and `seed` modes). These printed scripted
+  sales pitches or injected fake entities instead of going through the ingestion pipeline.
+  They must never be used as evidence. (T-004)
 
 ### Fixed
 
@@ -217,16 +239,6 @@ Versions remain `0.x` until signed installers ship as `v1.0.0`.
   macOS, Windows and Linux from `upii.spec`, runs `upii doctor` on each binary in an empty
   folder, and also runs on `workflow_dispatch` and on pull requests that touch the release
   files. Only a pushed `v*` tag creates a GitHub release.
-
-### Removed
-
-- The headline-numbers index under `docs/`, and the README section listing planned work. `.gitignore` no longer
-  names internal files; it keeps neutral patterns only.
-
-- The `upii demo` command (`investor`, `customer`, and `seed` modes). These printed scripted
-  sales pitches or injected fake entities instead of going through the ingestion pipeline.
-  They must never be used as evidence. (T-004)
-
 ## [0.9.1] - 2026-10-29
 
 ### Changed

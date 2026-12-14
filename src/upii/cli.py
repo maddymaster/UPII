@@ -1074,9 +1074,11 @@ def metrics(
     from upii.analysis.metrics import MetricsCollector
     
     collector = MetricsCollector()
-    
-    # Snapshot current DB stats before showing
-    collector.update_db_snapshot()
+
+    # Snapshot current DB stats before showing. Skipped in a folder with no
+    # upii.db, so `upii metrics` never creates the memory store.
+    if os.path.exists(config.db_path):
+        collector.update_db_snapshot()
     
     if action == "show":
         rows = collector.get_history()
@@ -1117,11 +1119,10 @@ def metrics(
                 console.print(mtable)
 
     elif action == "export":
-        rows = collector.export_all()
-        data = [dict(r) for r in rows]
+        data = collector.export_anonymized()
         with open(export_file, "w") as f:
             json.dump(data, f, indent=2, default=str)
-        console.print(f"[green]Exported transparency report to {export_file}[/green]")
+        console.print(f"[green]Exported anonymised metrics to {export_file}[/green]")
     else:
         console.print(f"[red]Unknown action: {action}[/red]")
 
