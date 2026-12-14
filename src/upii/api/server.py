@@ -34,7 +34,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from fastapi import Depends, FastAPI, Query, Request
-from fastapi.exceptions import RequestValidationError
+from fastapi.exceptions import RequestValidationError, ResponseValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
@@ -440,6 +440,22 @@ def create_app(allowed_hosts: Optional[List[str]] = None, instance: Optional[str
         msgs = ["{}: {}".format(".".join(str(p) for p in e.get("loc", ())), e.get("msg", "invalid"))
                 for e in exc.errors()]
         return error(422, "validation_error", "; ".join(msgs))
+
+    @app.exception_handler(ResponseValidationError)
+    async def _response_mismatch(request: Request, exc: ResponseValidationError):
+        # A handler's output broke its response model. The exception text carries the
+        # failing values (passages, paths), so neither the body nor the log gets it:
+        # field locations only. Handled here, it is not re-raised to the server log.
+        locs = []
+        for e in exc.errors():
+            loc = ".".join(str(p) for p in e.get("loc", ()))
+            if loc not in locs:
+                locs.append(loc)
+        shown = "; ".join(locs[:20]) + ("; ..." if len(locs) > 20 else "")
+        route = request.scope.get("route")
+        logger.error("Response did not match its model on %s %s at: %s", request.method,
+                     getattr(route, "path", None) or "unmatched", shown)
+        return error(500, "internal_error", f"Response did not match its declared model at: {shown}")
 
     @app.exception_handler(Exception)
     async def _unhandled(request: Request, exc: Exception):

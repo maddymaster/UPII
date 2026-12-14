@@ -15,6 +15,10 @@ Rules that apply to every endpoint:
   `ErrorBody`, on every endpoint that takes a body, query or path parameter. Its `error` is
   `validation_error` (the request failed validation; `detail` lists the failing fields) or,
   on `POST /ingest`, `no_supported_files`. Other error statuses are not declared yet.
+- If a response ever fails its own model (a server bug), the reply is
+  `500 {"error": "internal_error", "detail": "Response did not match its declared model at: <locations>"}`.
+  It names field locations only (for example `response.results.0.scores.fused`), never the
+  values, and the server log gets one line with the same locations and no traceback.
 - With `UPII_API_KEY` set, every endpoint needs the `X-API-Key` header.
 
 ## GET /health → `HealthResponse`
@@ -134,6 +138,7 @@ Anyone who can call it can read:
 - **Memory content**: /search `text`, /ask `passage` and `answer`.
 - **Exception text**: `files[].error`, a failed job's `error.detail`, `/health` check details
   (a FAIL can name the database path), and error bodies such as `internal_error` and
-  `retrieval_failed`, which carry the exception message.
+  `retrieval_failed`, which carry the exception message (except a response that fails its
+  model, which names locations only).
 
 Set `UPII_API_KEY` before allowing any non-loopback host.
