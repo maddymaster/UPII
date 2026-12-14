@@ -14,47 +14,21 @@ Versions remain `0.x` until signed installers ship as `v1.0.0`.
 
 ## [Unreleased]
 
-### Removed
-
-- The headline-numbers index under `docs/`, and the README section listing planned work. `.gitignore` no longer
-  names internal files; it keeps neutral patterns only.
-
-### Fixed
-
-- `upii ask` / `upii search` no longer create a store in an empty folder. A check at the CLI entry point now returns early with a clear message when `upii.db` is absent, instead of letting `SearchEngine()` and `LocalVectorStore()` create files as a side effect (T-053).
-
-### Changed
-
-- README brought in line with current behaviour (T-067). The opening example and Quickstart use the
-  sample corpus in `demo_dataset/`, with output copied from a real `upii ask` run ("Answered by",
-  token line, "Sources used" with file and passage). "Every answer is cited" is reworded: sources are
-  listed when the answer cites them, otherwise the closest passage is shown and labelled as not
-  cited, and a not-found answer is never filled from general knowledge. The retrieval figure is
-  removed; the link to `eval/README.md` stays so it can be reproduced. Install from source comes
-  first (real clone URL, `python3.12`), with a note that the PyPI release is older. New: a real
-  `## Status` heading (the `#status` links were broken), an MCP server section linking
-  `docs/mcp_setup.md`, overlay Escape / `--debug` / on-device answer line, and a link to
-  `docs/demo_runbook.md`. The device wording now says the corpus stays local unless a remote
-  answer model is chosen; the hash claim drops its percentage; the no-Ollama fallback is
-  described as a labelled mock; the comparison table keeps only the UPII column.
-- A model that declines in its own words and then confirms with `NOT_FOUND` is reported as not
-  found (T-063). When the single re-ask for an uncited answer (T-062) replies with the
-  `NOT_FOUND` token, or an uncited `NOT FOUND` / `NOT-FOUND` / `NOTFOUND`, the answer is now
-  `found: false` with no sources, on HTTP `/ask`, MCP `upii_ask`, `upii ask` and the overlay.
-  Before, it fell back to the first answer (`found: true`, nothing cited). `usage` covers both
-  calls. Same field and type; the value changes for these answers. The answer prompt also says
-  the whole reply must be exactly `NOT_FOUND`, with no explanation or apology, when the context
-  lacks the answer.
-- An answer that cites nothing is asked once more (T-062). When the model returns a found answer
-  with no [n] citation, `LocalLLM.answer()` asks again with a stricter instruction to cite. The
-  second answer is kept only if it cites at least one source and every [n] in it was in the
-  context; otherwise the first answer is kept and `upii ask` and the overlay show the closest
-  passage, labelled as not cited, as before. Never more than one re-ask. Abstentions, cited
-  answers, mock replies and provider errors (Gemini errors, connection failures) are not
-  re-asked. When a re-ask runs, `usage` is the total of both calls. The switch is the module
-  constant `REASK_UNCITED` (a config setting is a follow-up).
-
 ### Added
+
+- Email connector (T-016): `.eml` parsing (`parse_eml`), and minimisation of sensitive fields in
+  email bodies before they are returned. Passport, national ID and Aadhaar values are redacted,
+  including `#` separators and dash-separated values (the label is kept). Card numbers are redacted: an unbroken 13-19 digit run always, a number
+  grouped with spaces or dashes (4-4-4-4, Amex 4-6-5) only when it passes the Luhn check.
+  International (`+CC`) and 7-digit phone numbers are redacted; a number right after a reference
+  label (invoice, order, version, ID, room, ISBN, account no, part number, ZIP, ZIP+4, ref,
+  ticket, PO) is kept. Email
+  addresses and URLs in the body are redacted.
+- Calendar connector (T-016): `CalendarConnector(staging_mode=True)` sends parsed events to
+  `staging.db` (the approval inbox) instead of `upii.db`. The default, `staging_mode=False`, still
+  writes to `upii.db`; where consent is enforced for calendars is still open.
+- Synthetic connector fixtures under `tests/fixtures/ambient/` (Apple/Google/Outlook-style `.ics`,
+  `.mbox`, `.eml`) and connector tests (T-016).
 
 - `bench/token_savings.py` (T-006): counts the prompt tokens an answer model receives for a fixed
   question set over `demo_dataset/`, three ways through the same prompt template
@@ -132,7 +106,45 @@ Versions remain `0.x` until signed installers ship as `v1.0.0`.
 - `scripts/release/smoke_install_check.sh <wheel>` — smoke-test a wheel on a fresh
   install in an empty directory with HF_HUB_OFFLINE=1; exits non-zero if doctor fails.
 
+### Changed
+
+- Calendar connector parsing (T-016): RFC 5545 line unfolding, `TZID` and `VALUE=DATE` dates,
+  `ATTENDEE` with `CN` and `mailto`, and `VFREEBUSY` blocks skipped. Parsed events and staged content
+  keep only `SUMMARY`, `DTSTART`, `DTEND` and `ATTENDEE` (plus the `UID` and `TZID` ids);
+  `LOCATION`, `DESCRIPTION` and `ATTACH` are not kept.
+
+- README brought in line with current behaviour (T-067). The opening example and Quickstart use the
+  sample corpus in `demo_dataset/`, with output copied from a real `upii ask` run ("Answered by",
+  token line, "Sources used" with file and passage). "Every answer is cited" is reworded: sources are
+  listed when the answer cites them, otherwise the closest passage is shown and labelled as not
+  cited, and a not-found answer is never filled from general knowledge. The retrieval figure is
+  removed; the link to `eval/README.md` stays so it can be reproduced. Install from source comes
+  first (real clone URL, `python3.12`), with a note that the PyPI release is older. New: a real
+  `## Status` heading (the `#status` links were broken), an MCP server section linking
+  `docs/mcp_setup.md`, overlay Escape / `--debug` / on-device answer line, and a link to
+  `docs/demo_runbook.md`. The device wording now says the corpus stays local unless a remote
+  answer model is chosen; the hash claim drops its percentage; the no-Ollama fallback is
+  described as a labelled mock; the comparison table keeps only the UPII column.
+- A model that declines in its own words and then confirms with `NOT_FOUND` is reported as not
+  found (T-063). When the single re-ask for an uncited answer (T-062) replies with the
+  `NOT_FOUND` token, or an uncited `NOT FOUND` / `NOT-FOUND` / `NOTFOUND`, the answer is now
+  `found: false` with no sources, on HTTP `/ask`, MCP `upii_ask`, `upii ask` and the overlay.
+  Before, it fell back to the first answer (`found: true`, nothing cited). `usage` covers both
+  calls. Same field and type; the value changes for these answers. The answer prompt also says
+  the whole reply must be exactly `NOT_FOUND`, with no explanation or apology, when the context
+  lacks the answer.
+- An answer that cites nothing is asked once more (T-062). When the model returns a found answer
+  with no [n] citation, `LocalLLM.answer()` asks again with a stricter instruction to cite. The
+  second answer is kept only if it cites at least one source and every [n] in it was in the
+  context; otherwise the first answer is kept and `upii ask` and the overlay show the closest
+  passage, labelled as not cited, as before. Never more than one re-ask. Abstentions, cited
+  answers, mock replies and provider errors (Gemini errors, connection failures) are not
+  re-asked. When a re-ask runs, `usage` is the total of both calls. The switch is the module
+  constant `REASK_UNCITED` (a config setting is a follow-up).
+
 ### Fixed
+
+- `upii ask` / `upii search` no longer create a store in an empty folder. A check at the CLI entry point now returns early with a clear message when `upii.db` is absent, instead of letting `SearchEngine()` and `LocalVectorStore()` create files as a side effect (T-053).
 
 - `upii ask` and the overlay no longer show Markdown bold markers: "**15 December 2025**" is shown
   as "15 December 2025" (T-065). Citations are kept; the raw answer from HTTP /ask and MCP is
@@ -208,9 +220,13 @@ Versions remain `0.x` until signed installers ship as `v1.0.0`.
 
 ### Removed
 
+- The headline-numbers index under `docs/`, and the README section listing planned work. `.gitignore` no longer
+  names internal files; it keeps neutral patterns only.
+
 - The `upii demo` command (`investor`, `customer`, and `seed` modes). These printed scripted
   sales pitches or injected fake entities instead of going through the ingestion pipeline.
   They must never be used as evidence. (T-004)
+
 ## [0.9.1] - 2026-10-29
 
 ### Changed

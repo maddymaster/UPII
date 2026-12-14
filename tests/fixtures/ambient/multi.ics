@@ -1,0 +1,22 @@
+BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//MultiLine Test//EN
+BEGIN:VEVENT
+DTSTART;TZID=Europe/London:20260420T110000
+DTEND;TZID=Europe/London:20260420T123000
+SUMMARY:Quarterly Business Review -
+ Finance and Ops Update
+DESCRIPTION:Long description that should be dropped before durable storage. It contains confidential numbers.
+ATTACH;FMTTYPE=text/plain:https://example.com/report.txt
+LOCATION:Ash Conference Room B
+ATTENDEE;CN=Elena Park:mailto:elena.park@synthcorp.example.com
+ATTENDEE;CN=Felix Arun:mailto:felix.arun@synthcorp.example.com
+UID:evt-ml01@multiline.example.com
+END:VEVENT
+BEGIN:VEVENT
+DTSTART:20260505T080000
+DTEND:20260505T093000
+SUMMARY:One-on-One Sync
+UID:evt-ml02@multiline.example.com
+END:VEVENT
+END:VCALENDAR
