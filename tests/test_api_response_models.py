@@ -341,3 +341,66 @@ def test_live_422_bodies_validate_against_the_declared_schema(env):
         body = resp.json()
         assert body["error"] == code and isinstance(body["detail"], str), body
         _declared_422(spec, method, path)(body)
+
+
+# --- a response that breaks its model: generic 500, no content in body or log --
+
+SECRET = "SECRET-PASSAGE alpha kickoff is on Monday"
+
+
+def _break_scores(monkeypatch):
+    """Make every result's scores break the Scores model, carrying the passage text."""
+    from types import SimpleNamespace
+
+    from upii.analysis.search import SearchEngine
+
+    fake = SimpleNamespace(text=SECRET, doc_hash="d1", chunk_hash="c1", similarity=0.9,
+                           score=0.9, signals={})
+    monkeypatch.setattr(SearchEngine, "search",
+                        lambda self, q, limit=10, min_similarity=None: [fake])
+    monkeypatch.setattr(server, "_scores", lambda r: {"leak": r.text})
+
+
+@pytest.mark.parametrize("path,body,loc", [
+    ("/search", {"query": "alpha"}, "response.results.0.scores"),
+    ("/ask", {"question": "alpha", "no_answer": True, "debug": True},
+     "response.sources.0.scores"),
+])
+def test_response_model_mismatch_is_a_generic_500(env, caplog, path, body, loc):
+    import logging
+
+    tmp, monkeypatch = env
+    _setup(tmp, monkeypatch)
+    _break_scores(monkeypatch)
+    app = create_app()
+    caplog.set_level(logging.DEBUG)
+    # The default client re-raises any exception that escapes to the server; with the
+    # dedicated handler nothing escapes, so uvicorn has no traceback to log.
+    resp = TestClient(app, base_url=BASE_URL).post(path, json=body)
+    assert resp.status_code == 500
+    out = resp.json()
+    server.ErrorBody.model_validate(out)
+    assert out["error"] == "internal_error"
+    assert loc + ".leak" in out["detail"] and loc + ".semantic" in out["detail"]
+    assert "SECRET" not in resp.text and "leak'" not in resp.text and "input" not in resp.text
+    logged = "\n".join(r.getMessage() + (logging.Formatter().formatException(r.exc_info)
+                                          if r.exc_info else "") for r in caplog.records)
+    assert "SECRET" not in logged
+    assert any(r.name == "upii.api" and loc in r.getMessage() for r in caplog.records)
+
+
+def test_model_info_for_gemini_and_mock_validates():
+    from upii.analysis.llm import LocalLLM
+
+    with patch.object(config, "gemini_api_key", "test-key-not-used"):
+        gemini = LocalLLM(provider="remote")
+    info = gemini.model_info()
+    assert info["provider"] == "gemini" and info["location"] == "remote"
+    server.ModelInfo.model_validate(info)
+
+    with patch("upii.analysis.llm.ollama.list", side_effect=ConnectionError("down")):
+        mock = LocalLLM(provider="local")
+    assert mock.is_mock
+    info = mock.model_info()
+    assert info == {"name": "mock", "provider": "mock", "location": "local"}
+    server.ModelInfo.model_validate(info)

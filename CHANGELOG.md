@@ -46,7 +46,9 @@ Versions remain `0.x` until signed installers ship as `v1.0.0`.
   handler's raw output. `/audit` `details` is typed as any JSON value, so a stored `null` or
   list is returned as before. Every 422 is declared as the real error body
   (`ErrorBody`: `error` and `detail`, both strings) instead of FastAPI's
-  `HTTPValidationError`; other error statuses are not declared yet.
+  `HTTPValidationError`; other error statuses are not declared yet. A response that fails its own model
+  returns a generic 500 `internal_error` that names field locations only, and the server log
+  gets one line with those locations; neither carries the failing values (passages, paths).
 - `bench/token_savings.py` (T-006): counts the prompt tokens an answer model receives for a fixed
   question set over `demo_dataset/`, three ways through the same prompt template
   (`LocalLLM._answer_prompt`): the whole corpus, the full documents behind UPII's retrieved
