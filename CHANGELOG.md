@@ -16,6 +16,10 @@ Versions remain `0.x` until signed installers ship as `v1.0.0`.
 
 ### Added
 
+- `docs/adr/0001-multi-device-sync.md` (proposed, not approved): compares a LAN hub with thin
+  clients, peer-to-peer CRDT replication and a hub of record with offline device caches for
+  syncing one person's devices without a cloud, and recommends the hub of record with caches.
+  No code.
 - Email connector (T-016): `.eml` parsing (`parse_eml`), and minimisation of sensitive fields in
   email bodies before they are returned. Passport, national ID and Aadhaar values are redacted,
   including `#` separators and dash-separated values (the label is kept). Card numbers are redacted: an unbroken 13-19 digit run always, a number
