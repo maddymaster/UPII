@@ -15,8 +15,17 @@ Examples:
     # full-history baseline, LoCoMo, all 10 conversations, local models
     python bench/memory/run.py --benchmark locomo --backend full_history --name locomo-full-local
 
-    # one-conversation smoke test of another backend
+    # one-conversation smoke test of another backend, at every context budget
     python bench/memory/run.py --benchmark locomo --backend vector --conversations 0 --max-questions 5 --name smoke-vector
+
+    # the pre-flight slice: one conversation for every configuration, under one spend cap
+    python bench/memory/run.py --slice --name preflight --max-spend-usd CAP --mem0-original-cutoff N \
+        --answerer-url openai --judge-url openai
+
+Every backend except full_history and no_context is answered at token budgets of the
+memory block (see TOKEN_BUDGETS) instead of item cutoffs; mem0_oss also gets one cell at
+the harness's original item cutoff (--mem0-original-cutoff). Results go under labels
+such as budget_4000, original_top_200, all (full history) and no_context.
 
 Models are reached through OpenAI-compatible endpoints. Local Ollama is the default.
 The answerer URL comes from --answerer-url or the UPII_BENCH_ANSWERER_URL environment
@@ -65,6 +74,17 @@ OPENAI_URL = "https://api.openai.com/v1"
 CHARS_PER_TOKEN = 3.0
 RESERVED_TOKENS = 4096  # the harness asks for up to 4096 output tokens
 UNLIMITED = 100_000  # "cutoff" that keeps every memory (full-history backend)
+
+# Context budgets: tokens of the memory block in the answer prompt, counted with one
+# tokenizer for every backend. Results are taken in rank order until the first one that
+# does not fit; the harness then sorts what was taken by date, as it always does.
+TOKEN_BUDGETS = (1000, 2000, 4000, 8000)
+HEADLINE_BUDGET = 4000
+TOKENIZER = "o200k_base"
+HARNESS_MEMORY_LIMIT = 200  # the harness's own cap on memories in the LoCoMo answer prompt
+SHIPPED_MIN_SIMILARITY = 0.20  # upii's default rag_min_similarity
+UPII_ROWS = {"no-threshold": "upii: no threshold", "shipped": "upii: shipped (0.20)",
+             "tuned": "upii: tuned"}
 LOG = logging.getLogger("bench.memory")
 
 # OpenAI list prices, USD per 1M tokens (input, output), checked 2026-11-24. A paid model that is
@@ -138,15 +158,17 @@ class AnswerTokens:
     ``answer_tokens.json`` so ``--resume`` keeps earlier questions.
     """
 
-    def __init__(self, path: str) -> None:
+    def __init__(self, path: str | None) -> None:
         self.path = path
         self.tokens: list[int] = []
-        if os.path.exists(path):
+        if path and os.path.exists(path):
             with open(path, encoding="utf-8") as f:
                 self.tokens = list(json.load(f).get("prompt_tokens", []))
 
     def add(self, prompt_tokens: int) -> None:
         self.tokens.append(int(prompt_tokens))
+        if not self.path:
+            return
         tmp = self.path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump({"prompt_tokens": self.tokens}, f)
@@ -297,7 +319,7 @@ def strict(client, context_length: int | None = None):
             raise ModelCallFailed(
                 f"{client.model}: prompt of ~{int(len(user) / CHARS_PER_TOKEN)} tokens does not fit "
                 f"the served context of {context_length}; raise OLLAMA_CONTEXT_LENGTH for that "
-                "Ollama server, or use smaller --cutoffs")
+                "Ollama server, or use smaller --budgets")
         out = await gen(*a, **kw)
         if not out:
             raise ModelCallFailed(f"{client.model}: empty answer after retries")
@@ -339,7 +361,7 @@ def git_dirty(path: str) -> bool:
 
 def package_versions() -> dict:
     out = {}
-    for p in ("openai", "aiohttp", "pydantic", "mem0ai", "qdrant-client",
+    for p in ("openai", "aiohttp", "pydantic", "tiktoken", "mem0ai", "qdrant-client",
               "sentence-transformers", "torch", "lancedb", "numpy"):
         try:
             out[p] = importlib_metadata.version(p)
@@ -348,14 +370,217 @@ def package_versions() -> dict:
     return out
 
 
+# -- context budgets and cells --------------------------------------------------------
+_ENCODER = None
+
+
+def token_counter():
+    """Token count with the one tokenizer used for every backend's memory block."""
+    global _ENCODER
+    if _ENCODER is None:
+        import tiktoken
+        _ENCODER = tiktoken.get_encoding(TOKENIZER)
+    enc = _ENCODER
+    return lambda text: len(enc.encode(text, disallowed_special=()))
+
+
+def select_within_budget(available: int, budget: int, tokens_of) -> int:
+    """How many results, taken in rank order, fit in ``budget`` tokens.
+
+    ``tokens_of(k)`` is the token count of the memory block built from the first ``k``
+    results. Stops at the first result that does not fit, even if a later, shorter one
+    would. Counts grow with ``k``, so the answer is found by bisection and then checked.
+    """
+    lo, hi = 0, available  # tokens_of(lo) fits (or lo == 0); find the largest k that fits
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if tokens_of(mid) <= budget:
+            lo = mid
+        else:
+            hi = mid - 1
+    if lo < available and tokens_of(lo + 1) <= budget:  # counts were not monotone: walk
+        k = 0
+        while k < available and tokens_of(k + 1) <= budget:
+            k += 1
+        return k
+    return lo
+
+
+def cell_size(label: str, available: int, harness_limit: int | None = HARNESS_MEMORY_LIMIT,
+              tokens_of=None) -> int:
+    """Number of top-ranked results the answer prompt gets for one result cell."""
+    if label == "all":
+        return available
+    if label == "no_context":
+        return 0
+    if label.startswith("original_top_"):
+        n = int(label.rsplit("_", 1)[1])
+        return min(n, available, harness_limit) if harness_limit else min(n, available)
+    if label.startswith("budget_"):
+        return select_within_budget(available, int(label.rsplit("_", 1)[1]), tokens_of)
+    raise ValueError(f"unknown cell {label!r}")
+
+
+_SENTINEL = "\x00MEMORIES\x00"
+
+
+def _block_fn(render, template_with_sentinel: str):
+    """``items -> memory block``: the part of the harness's answer prompt that holds the
+    memories, cut out of the prompt the harness renders."""
+    prefix, suffix = template_with_sentinel.split(_SENTINEL)
+
+    def block(items):
+        prompt = render(items)
+        return prompt[len(prefix): len(prompt) - len(suffix)]
+    return block
+
+
+def locomo_block_fn(question: str, reference_date: str | None):
+    from benchmarks.locomo import prompts as P
+    render = lambda items: P.get_answer_generation_prompt(question, items,
+                                                          reference_date=reference_date,
+                                                          user_profile=None)
+    template = P.ANSWER_GENERATION_PROMPT.format(memories=_SENTINEL, question=question,
+                                                 reference_date=reference_date or "2023")
+    return _block_fn(render, template)
+
+
+def longmemeval_block_fn(question: str, question_date_human: str):
+    from benchmarks.longmemeval import prompts as MP
+    render = lambda items: MP.get_answer_generation_prompt(
+        question=question, search_results=sorted(items, key=lambda x: x.get("created_at") or ""),
+        question_date=question_date_human, user_profile=None)
+    template = MP.ANSWER_GENERATION_PROMPT.format(memories=_SENTINEL, question_date=question_date_human,
+                                                  question=question)
+    return _block_fn(render, template)
+
+
+class _Retrieved:
+    """Hands the harness the results already retrieved (and timed) for this question."""
+
+    def __init__(self, results):
+        self.results = results
+
+    async def search(self, *_a, **_kw):
+        return list(self.results)
+
+
+class CallTimer:
+    """Wall time of each answer call, in milliseconds."""
+
+    def __init__(self, client) -> None:
+        self.last_ms: float | None = None
+        inner = client.generate
+
+        async def generate(*a, **kw):
+            t0 = time.monotonic()
+            try:
+                return await inner(*a, **kw)
+            finally:
+                self.last_ms = round((time.monotonic() - t0) * 1000, 1)
+
+        client.generate = generate
+
+    def take(self) -> float | None:
+        ms, self.last_ms = self.last_ms, None
+        return ms
+
+
+def prepare_store(backend, user_id: str) -> float:
+    """Build the backend's store for ``user_id`` before any search is timed; seconds taken."""
+    t0 = time.monotonic()
+    prep = getattr(backend, "prepare", None)
+    if prep is not None:
+        prep(user_id)
+    return round(time.monotonic() - t0, 3)
+
+
+async def _timed_search(backend, question: str, user_id: str, top_k: int):
+    from benchmarks.common.mem0_client import format_search_results
+    t0 = time.monotonic()
+    raw = await backend.search(question, user_id, top_k=top_k)
+    ms = round((time.monotonic() - t0) * 1000, 1)
+    formatted, _ = format_search_results(raw)
+    return raw, formatted, ms
+
+
+async def _cells(args, formatted, block, ask, timer, tokens, count, harness_limit):
+    """Answer and judge one question once per cell; returns (first harness result, cells)."""
+    from benchmarks.common.utils import cutoff_label
+
+    tokens_of = lambda k: count(block(formatted[:k]))
+    first, cells = None, {}
+    for label in args.cells:
+        n = cell_size(label, len(formatted), harness_limit=harness_limit, tokens_of=tokens_of)
+        before = len(tokens.tokens)
+        r = await ask(n)
+        cell = r["cutoff_results"][cutoff_label(n)]
+        cell["memory_tokens"] = tokens_of(n) if n else 0
+        cell["answer_ms"] = timer.take()
+        cell["answer_prompt_tokens"] = tokens.tokens[before] if len(tokens.tokens) > before else None
+        cells[label] = cell
+        first = first or r
+    return first, cells
+
+
+async def locomo_question(L, args, qa, qi, ci, user_id, backend, answerer, judge, ref_date,
+                          timer, tokens, count=None) -> dict:
+    """One LoCoMo question: one timed search, then the harness's own answer and judge code
+    once per cell, each with its own slice of the same ranked results."""
+    count = count or token_counter()
+    raw, formatted, ms = await _timed_search(backend, qa["question"], user_id, args.top_k)
+    retrieved = _Retrieved(raw)
+
+    async def ask(n):
+        return await L.process_question(
+            qa=qa, qa_idx=qi, conv_idx=ci, user_id=user_id, mem0=retrieved, answerer=answerer,
+            judge_llm=judge, cutoffs=[n], top_k=args.top_k, reference_date_human=ref_date,
+            user_profile=None, evidence_lookup=None, predict_only=False, logger=LOG)
+
+    r, cells = await _cells(args, formatted, locomo_block_fn(qa["question"], ref_date), ask, timer,
+                            tokens, count, getattr(args, "harness_memory_limit", HARNESS_MEMORY_LIMIT))
+    r["cutoff_results"] = cells
+    r["retrieval"]["search_latency_ms"] = ms
+    r["retrieval_ms"] = ms
+    return r
+
+
+async def longmemeval_question(M, args, q, user_id, backend, answerer, judge, timer, tokens,
+                               count=None) -> dict:
+    count = count or token_counter()
+    raw, formatted, ms = await _timed_search(backend, q["question"], user_id, args.top_k)
+    qdate = M.parse_longmemeval_date_human(q["question_date"]) if q.get("question_date") else ""
+
+    async def ask(n):
+        return await M.process_question_answerer(
+            question=q, user_id=user_id, mem0=None, answerer=answerer, judge_llm=judge,
+            cutoffs=[n], top_k=args.top_k, user_profile=None, predict_only=False, logger=LOG,
+            existing_search_results=formatted)
+
+    r, cells = await _cells(args, formatted, longmemeval_block_fn(q["question"], qdate), ask, timer,
+                            tokens, count, None)
+    r["cutoff_results"] = cells
+    r["retrieval"]["search_latency_ms"] = ms
+    r["retrieval_ms"] = ms
+    return r
+
+
+def _progress(r: dict) -> str:
+    return " ".join(f"{k}={v['judgment']}" for k, v in r["cutoff_results"].items())
+
+
 # -- LoCoMo -----------------------------------------------------------------------
-async def run_locomo(args, backend, answerer, judge, raw_dir: str, run_id: str) -> list[dict]:
+async def run_locomo(args, backend, answerer, judge, raw_dir: str, run_id: str,
+                     timer, tokens, store_build: list) -> list[dict]:
     from benchmarks.common.utils import GracefulShutdown, save_result_json
     from benchmarks.locomo import prompts as P
     from benchmarks.locomo import run as L
 
-    if args.backend == "full_history":
-        P.ANSWERER_MEMORY_LIMIT = UNLIMITED  # the whole conversation, not the top 200
+    # A token budget can hold more memories than the harness's own prompt cap; the cap is
+    # lifted, and the original-cutoff cell applies it itself (see cell_size).
+    args.harness_memory_limit = P.ANSWERER_MEMORY_LIMIT if P.ANSWERER_MEMORY_LIMIT != UNLIMITED \
+        else HARNESS_MEMORY_LIMIT
+    P.ANSWERER_MEMORY_LIMIT = UNLIMITED
     dataset = L.load_dataset(args.dataset_path)
     categories = [int(c) for c in args.categories.split(",")]
     conv_indices = [int(c) for c in args.conversations.split(",")]
@@ -371,6 +596,7 @@ async def run_locomo(args, backend, answerer, judge, raw_dir: str, run_id: str) 
                                                          tempfile.mkdtemp(), shutdown, debug=False)
             if not ok:
                 LOG.warning("ingest reported failures for conversation %d", ci)
+            store_build.append(prepare_store(backend, user_id))
             sessions = L.get_sorted_sessions(entry["conversation"])
             ref_date = sessions[-1][1] if sessions else None
             qs = [(qi, qa) for qi, qa in enumerate(entry.get("qa", []))
@@ -386,28 +612,20 @@ async def run_locomo(args, backend, answerer, judge, raw_dir: str, run_id: str) 
                         results.append(json.load(f))
                     continue
                 t0 = time.monotonic()
-                r = await L.process_question(
-                    qa=qa, qa_idx=qi, conv_idx=ci, user_id=user_id, mem0=backend,
-                    answerer=answerer, judge_llm=judge, cutoffs=args.cutoff_list,
-                    top_k=args.top_k, reference_date_human=ref_date, user_profile=None,
-                    evidence_lookup=None, predict_only=False, logger=LOG)
+                r = await locomo_question(L, args, qa, qi, ci, user_id, backend, answerer, judge,
+                                          ref_date, timer, tokens)
                 r["elapsed_s"] = round(time.monotonic() - t0, 2)
                 save_result_json(path, r)
                 results.append(r)
-                print(f"conv {ci} q {n}/{len(qs)} {r['elapsed_s']}s "
-                      + " ".join(f"{k}={v['judgment']}" for k, v in r["cutoff_results"].items())
+                print(f"conv {ci} q {n}/{len(qs)} {r['elapsed_s']}s {_progress(r)}"
                       + (f" | {SPEND.line()}" if SPEND else ""), flush=True)
             await backend.delete_user(user_id)
     return results
 
 
-def locomo_metrics(results: list[dict], cutoffs: list[int]) -> dict:
-    from benchmarks.locomo import run as L
-    return L.compute_locomo_metrics(results, cutoffs)
-
-
 # -- LongMemEval -------------------------------------------------------------------
-async def run_longmemeval(args, backend, answerer, judge, raw_dir: str, run_id: str) -> list[dict]:
+async def run_longmemeval(args, backend, answerer, judge, raw_dir: str, run_id: str,
+                          timer, tokens, store_build: list) -> list[dict]:
     from benchmarks.common.utils import GracefulShutdown, save_result_json
     from benchmarks.longmemeval import run as M
 
@@ -428,24 +646,65 @@ async def run_longmemeval(args, backend, answerer, judge, raw_dir: str, run_id: 
                 continue
             ok, user_id, _ = await M.ingest_question(q, backend, LOG, run_id, tempfile.mkdtemp(),
                                                      shutdown, debug=False)
+            store_build.append(prepare_store(backend, user_id))
             t0 = time.monotonic()
-            r = await M.process_question_answerer(
-                question=q, user_id=user_id, mem0=backend, answerer=answerer, judge_llm=judge,
-                cutoffs=args.cutoff_list, top_k=args.top_k, user_profile=None,
-                predict_only=False, logger=LOG)
+            r = await longmemeval_question(M, args, q, user_id, backend, answerer, judge, timer, tokens)
             r["elapsed_s"] = round(time.monotonic() - t0, 2)
             save_result_json(path, r)
             results.append(r)
             await backend.delete_user(user_id)
-            print(f"q {n}/{len(questions)} {r['elapsed_s']}s "
-                  + " ".join(f"{k}={v['judgment']}" for k, v in r["cutoff_results"].items())
+            print(f"q {n}/{len(questions)} {r['elapsed_s']}s {_progress(r)}"
                   + (f" | {SPEND.line()}" if SPEND else ""), flush=True)
     return results
 
 
-def longmemeval_metrics(results: list[dict], cutoffs: list[int]) -> dict:
-    from benchmarks.longmemeval import run as M
-    return M.compute_longmemeval_metrics(results, cutoffs)
+def cell_metrics(benchmark: str, results: list[dict], cells: list[str]) -> dict:
+    """The harness's own metrics, computed once per cell."""
+    if benchmark == "locomo":
+        from benchmarks.locomo.run import compute_locomo_metrics as compute
+    else:
+        from benchmarks.longmemeval.run import compute_longmemeval_metrics as compute
+    out = {}
+    for label in cells:
+        one = [dict(r, cutoff_results={"top_1": (r.get("cutoff_results") or {}).get(label, {})})
+               for r in results]
+        out[label] = compute(one, [1])["top_1"]
+    return out
+
+
+# -- latency and load -----------------------------------------------------------------
+def percentiles(values) -> dict | None:
+    v = sorted(x for x in values if x is not None)
+    if not v:
+        return None
+    pick = lambda q: v[min(len(v) - 1, int(q * len(v)))]
+    return {"n": len(v), "p50": pick(0.5), "p95": pick(0.95), "mean": round(sum(v) / len(v), 1)}
+
+
+def load_average() -> list[float] | None:
+    """1, 5 and 15 minute load average (None where the platform has none)."""
+    try:
+        return [round(float(x), 2) for x in os.getloadavg()]
+    except (AttributeError, OSError):
+        return None
+
+
+def latency_summary(results: list[dict], store_build: list) -> dict:
+    cells = [c for r in results for c in (r.get("cutoff_results") or {}).values()]
+    return {"retrieval_ms": percentiles(r.get("retrieval_ms") for r in results),
+            "answer_call_ms": percentiles(c.get("answer_ms") for c in cells),
+            "store_build_s": percentiles(store_build)}
+
+
+def cell_summary(results: list[dict], cells: list[str]) -> dict:
+    out = {}
+    for label in cells:
+        cs = [(r.get("cutoff_results") or {}).get(label) or {} for r in results]
+        out[label] = {"answer_prompt_tokens": percentiles(c.get("answer_prompt_tokens") for c in cs),
+                      "memory_tokens": percentiles(c.get("memory_tokens") for c in cs),
+                      "memories": percentiles(c.get("memories_evaluated") for c in cs),
+                      "answer_ms": percentiles(c.get("answer_ms") for c in cs)}
+    return out
 
 
 # -- report -----------------------------------------------------------------------------
@@ -465,13 +724,18 @@ def overall_score(metrics: dict) -> dict:
     return out
 
 
+def _p(d: dict | None, unit: str = "") -> str:
+    return f"p50 {d['p50']:,}{unit}, p95 {d['p95']:,}{unit} (n {d['n']})" if d else "not recorded"
+
+
 def write_report(out_dir: str, summary: dict) -> str:
     with open(os.path.join(out_dir, "summary.json"), "w", encoding="utf-8") as f:
         json.dump(summary, f, indent=2, sort_keys=True)
         f.write("\n")
     s = summary
+    lat = s.get("latency") or {}
     lines = [
-        f"# Memory benchmark: {s['benchmark']} / {s['backend']} ({s['name']})",
+        f"# Memory benchmark: {s['benchmark']} / {s['configuration']} ({s['name']})",
         "",
         "LoCoMo is licensed CC BY-NC 4.0 (non-commercial use; see METHOD.md, Licences)."
         if s["benchmark"] == "locomo" else "Licence of this dataset: see METHOD.md, Licences.",
@@ -480,16 +744,29 @@ def write_report(out_dir: str, summary: dict) -> str:
         "",
         "## Result",
         "",
-        "| Cutoff | Overall accuracy |",
-        "|---|---|",
+        "| Cell | Overall accuracy | Prompt tokens per answer (mean) | Memories shown (mean) |",
+        "|---|---|---|---|",
     ]
-    for label, v in s["overall"].items():
-        lines.append(f"| {label} | {v:.3f} |" if isinstance(v, float) and v <= 1 else f"| {label} | {v} |")
+    for label in s["cells"]:
+        v = s["overall"].get(label)
+        c = (s.get("cell_stats") or {}).get(label) or {}
+        tok = (c.get("answer_prompt_tokens") or {}).get("mean", "n/a")
+        mem = (c.get("memories") or {}).get("mean", "n/a")
+        acc = "n/a" if v is None else (f"{v:.3f}" if isinstance(v, float) and v <= 1 else f"{v}")
+        lines.append(f"| {label} | {acc} | {tok} | {mem} |")
     lines += [
         "",
+        f"- Configuration: {s['configuration']}; cells {', '.join(s['cells'])}",
+        f"- Context budgets: {s['budgets']} tokens of the memory block ({s['tokenizer']}), "
+        f"headline {s['headline_budget']}; this run: {s['budgets_run'] or 'none (unbudgeted cell)'}",
+        f"- Mem0 original-cutoff cell: {s['mem0_original_cutoff'] if s['mem0_original_cutoff'] else 'not in this run'}",
         f"- Questions scored: {s['questions']} (categories {s.get('categories', 'n/a')})",
         f"- Conversations / questions in scope: {s.get('scope')}",
-        f"- Mean seconds per question (answer + judge): {s['mean_seconds_per_question']}",
+        f"- Retrieval time per question (store built before timing): {_p(lat.get('retrieval_ms'), ' ms')}",
+        f"- Answer-call time per call: {_p(lat.get('answer_call_ms'), ' ms')}",
+        f"- Store build per conversation (not timed as retrieval): {_p(lat.get('store_build_s'), ' s')}",
+        f"- Load average (1, 5, 15 min) at start {s['load_average']['start']}, at end {s['load_average']['end']}",
+        f"- Mean seconds per question (all cells: answer + judge): {s['mean_seconds_per_question']}",
         (f"- Answer context (prompt tokens per answer, as the answerer reported): mean "
          f"{s['answer_prompt_tokens']['mean']:,}, p50 {s['answer_prompt_tokens']['p50']:,}, "
          f"p95 {s['answer_prompt_tokens']['p95']:,} over {s['answer_prompt_tokens']['answers']} answer calls"
@@ -507,13 +784,13 @@ def write_report(out_dir: str, summary: dict) -> str:
          f"({s['spend']['input_tokens']:,} input and {s['spend']['output_tokens']:,} output tokens, "
          f"{s['spend']['calls']} calls; cap ${s['spend']['cap_usd']:.2f})" if s.get("spend") else
          "- Paid API spend: none (local models only)"),
-        f"- Top-k {s['top_k']}, cutoffs {s['cutoffs']}",
+        f"- Top-k {s['top_k']}; upii threshold {s.get('upii_min_similarity')}",
         f"- Harness `{s['harness_commit']}`; dataset sha256 `{s['dataset_sha256']}`",
         f"- upii commit `{s['upii_commit']}`{' (with local changes)' if s['upii_dirty'] else ''}",
         f"- Python {s['python']}, {s['platform']}; packages {s['packages']}",
         f"- Started {s['started']}, finished {s['finished']}",
         "",
-        "## Metrics (harness output)",
+        "## Metrics (harness output, per cell)",
         "",
         "```json",
         json.dumps(s["metrics"], indent=2, sort_keys=True),
@@ -526,8 +803,9 @@ def write_report(out_dir: str, summary: dict) -> str:
     return path
 
 
-# -- main -------------------------------------------------------------------------------
+# -- arguments ------------------------------------------------------------------------
 def parse_args(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--benchmark", choices=["locomo", "longmemeval"], default="locomo")
     ap.add_argument("--backend", choices=BACKENDS, default="full_history")
@@ -538,33 +816,181 @@ def parse_args(argv=None):
     ap.add_argument("--judge-model", default=DEFAULT_JUDGE)
     ap.add_argument("--judge-url", default=DEFAULT_JUDGE_URL, help="OpenAI-compatible /v1 URL, or 'openai'")
     ap.add_argument("--thinking", action="store_true", help="leave Ollama model thinking on (default off)")
-    ap.add_argument("--conversations", default="0,1,2,3,4,5,6,7,8,9", help="LoCoMo conversation indices")
+    ap.add_argument("--conversations", default=None,
+                    help="LoCoMo conversation indices (default all ten; 0 with --slice)")
     ap.add_argument("--categories", default="1,2,3,4", help="LoCoMo categories (5 = adversarial, excluded as in the harness)")
     ap.add_argument("--max-questions", type=int, default=None, help="per conversation (LoCoMo) or total (LongMemEval)")
     ap.add_argument("--top-k", type=int, default=200)
-    ap.add_argument("--cutoffs", default=None, help="default: unlimited for full_history, else 10,20,50,200")
+    ap.add_argument("--budgets", default=None,
+                    help="token budgets of the memory block, comma-separated "
+                         f"(default {','.join(map(str, TOKEN_BUDGETS))}; not used by full_history and no_context)")
+    ap.add_argument("--mem0-original-cutoff", type=int, default=None,
+                    help="mem0_oss: also answer at this item cutoff of the harness (required for mem0_oss)")
     ap.add_argument("--mem0-llm", default="qwen3.8:27b", help="extraction model for mem0_oss (this machine's Ollama)")
-    ap.add_argument("--upii-min-similarity", type=float, default=None)
+    ap.add_argument("--upii-row", choices=sorted(UPII_ROWS), default="no-threshold",
+                    help="upii: no-threshold, shipped (threshold 0.20, headline budget only) or tuned")
+    ap.add_argument("--upii-min-similarity", type=float, default=None, help="upii --upii-row tuned: the tuned threshold")
+    ap.add_argument("--slice", action="store_true",
+                    help="pre-flight slice: one conversation for every configuration, under --max-spend-usd")
+    ap.add_argument("--upii-tuned-min-similarity", type=float, default=None,
+                    help="--slice: the tuned upii threshold (the tuned row is left out without it)")
     ap.add_argument("--resume", action="store_true", help="keep raw/ results of an earlier run with this name")
-    ap.add_argument("--max-spend-usd", type=float, default=DEFAULT_MAX_SPEND_USD,
-                    help="stop when the estimated paid-API spend reaches this (default 15)")
+    ap.add_argument("--max-spend-usd", type=float, default=None,
+                    help=f"stop when the estimated paid-API spend reaches this (default {DEFAULT_MAX_SPEND_USD:g}; "
+                         "required with --slice, where it caps the whole slice)")
     ap.add_argument("--untracked-spend-usd", type=float, default=0.0,
                     help="spend from calls made before the guard existed, counted toward the cap")
     args = ap.parse_args(argv)
+    args.argv = argv
     args.answerer_url = resolve_url(args.answerer_url)
     args.judge_url = resolve_url(args.judge_url)
-    if args.cutoffs is None:
-        args.cutoffs = str(UNLIMITED) if args.backend == "full_history" else "10,20,50,200"
-    args.cutoff_list = [int(c) for c in args.cutoffs.split(",") if c.strip()]
+
+    if args.slice:
+        if args.benchmark != "locomo":
+            ap.error("--slice runs LoCoMo only")
+        if args.max_spend_usd is None:
+            ap.error("--slice needs --max-spend-usd: the cap for the whole slice")
+        if args.mem0_original_cutoff is None:
+            ap.error("--slice needs --mem0-original-cutoff (the Mem0 cell at the harness's original cutoff)")
+        if args.conversations is None:
+            args.conversations = "0"
+        return args
+    if args.max_spend_usd is None:
+        args.max_spend_usd = DEFAULT_MAX_SPEND_USD
+    if args.conversations is None:
+        args.conversations = "0,1,2,3,4,5,6,7,8,9"
+
+    budgets = [int(b) for b in (args.budgets or ",".join(map(str, TOKEN_BUDGETS))).split(",") if b.strip()]
+    if args.backend == "mem0_oss" and args.mem0_original_cutoff is None:
+        ap.error("mem0_oss needs --mem0-original-cutoff: the harness's original item cutoff "
+                 "for the one cell comparable with the paper")
+    if args.backend != "mem0_oss" and args.mem0_original_cutoff is not None:
+        ap.error("--mem0-original-cutoff is for --backend mem0_oss only")
+    if args.backend != "upii" and (args.upii_row != "no-threshold" or args.upii_min_similarity is not None):
+        ap.error("--upii-row and --upii-min-similarity are for --backend upii only")
+    args.configuration = args.backend
+    if args.backend == "upii":
+        args.configuration = UPII_ROWS[args.upii_row]
+        if args.upii_row == "no-threshold" and args.upii_min_similarity is not None:
+            ap.error("the 'no threshold' row takes no --upii-min-similarity; use --upii-row tuned")
+        if args.upii_row == "tuned" and args.upii_min_similarity is None:
+            ap.error("--upii-row tuned needs --upii-min-similarity")
+        if args.upii_row == "shipped":
+            if args.upii_min_similarity not in (None, SHIPPED_MIN_SIMILARITY) or args.budgets:
+                ap.error("the shipped row runs threshold 0.20 at the headline budget only")
+            args.upii_min_similarity = SHIPPED_MIN_SIMILARITY
+            budgets = [HEADLINE_BUDGET]
+
+    if args.backend == "full_history":
+        args.budget_list, args.cells = [], ["all"]
+    elif args.backend == "no_context":
+        args.budget_list, args.cells = [], ["no_context"]
+    else:
+        args.budget_list = budgets
+        args.cells = [f"budget_{b}" for b in budgets]
+        if args.backend == "mem0_oss":
+            args.cells.append(f"original_top_{args.mem0_original_cutoff}")
     return args
 
 
+def run_settings(args) -> dict:
+    """What this run compared, as recorded in every run's summary."""
+    return {"configuration": args.configuration, "cells": list(args.cells),
+            "budgets": list(TOKEN_BUDGETS), "headline_budget": HEADLINE_BUDGET,
+            "budgets_run": list(args.budget_list), "tokenizer": TOKENIZER,
+            "mem0_original_cutoff": args.mem0_original_cutoff,
+            "upii_row": UPII_ROWS[args.upii_row] if args.backend == "upii" else None,
+            "upii_min_similarity": args.upii_min_similarity if args.backend == "upii" else None,
+            "harness_memory_limit": getattr(args, "harness_memory_limit", None)}
+
+
+# -- pre-flight slice ------------------------------------------------------------------
+def slice_plan(args) -> list[tuple[str, list[str]]]:
+    """(folder, run.py arguments) for every configuration, one conversation each."""
+    base = ["--benchmark", "locomo", "--conversations", args.conversations,
+            "--answerer-model", args.answerer_model, "--answerer-url", args.answerer_url,
+            "--judge-model", args.judge_model, "--judge-url", args.judge_url,
+            "--categories", args.categories, "--top-k", str(args.top_k), "--mem0-llm", args.mem0_llm]
+    if args.thinking:
+        base.append("--thinking")
+    if args.max_questions is not None:
+        base += ["--max-questions", str(args.max_questions)]
+    if args.resume:
+        base.append("--resume")
+    configs = [("full_history", ["--backend", "full_history"]),
+               ("no_context", ["--backend", "no_context"]),
+               ("vector", ["--backend", "vector"]),
+               ("mem0_oss", ["--backend", "mem0_oss", "--mem0-original-cutoff", str(args.mem0_original_cutoff)]),
+               ("upii-no-threshold", ["--backend", "upii"]),
+               ("upii-shipped", ["--backend", "upii", "--upii-row", "shipped"])]
+    if args.upii_tuned_min_similarity is not None:
+        configs.append(("upii-tuned", ["--backend", "upii", "--upii-row", "tuned",
+                                       "--upii-min-similarity", str(args.upii_tuned_min_similarity)]))
+    return [(slug, base + extra + ["--name", f"{args.name}/{slug}"]) for slug, extra in configs]
+
+
+def slice_spend(root: str, slugs: list[str]) -> dict:
+    """Estimated spend of each configuration, from its spend.json (0 when it made no paid call)."""
+    out = {}
+    for slug in slugs:
+        path = os.path.join(root, slug, "spend.json")
+        usd = 0.0
+        if os.path.exists(path):
+            with open(path, encoding="utf-8") as f:
+                d = json.load(f)
+            usd = float(d.get("usd", 0.0)) + float(d.get("untracked_usd", 0.0))
+        out[slug] = round(usd, 4)
+    return out
+
+
+def remaining_cap(cap: float, spend: dict) -> float:
+    return round(cap - sum(spend.values()), 4)
+
+
+def print_slice_spend(spend: dict, cap: float) -> None:
+    print("slice spend per configuration (estimated from list prices):")
+    for slug, usd in spend.items():
+        print(f"  {slug:<20} ${usd:.4f}")
+    print(f"slice spend ${sum(spend.values()):.4f} of ${cap:.2f}", flush=True)
+
+
+async def run_slice(args) -> dict:
+    root = os.path.join(HERE, "results", args.name)
+    plan = slice_plan(args)
+    done, stopped = [], None
+    try:
+        for slug, argv in plan:
+            left = remaining_cap(args.max_spend_usd, slice_spend(root, done + [slug]))
+            if left <= 0:
+                stopped = f"slice cap reached before {slug}"
+                break
+            print(f"== slice: {slug} (cap left ${left:.4f})", flush=True)
+            await amain(parse_args(argv + ["--max-spend-usd", f"{left:.4f}"]))
+            done.append(slug)
+    except BudgetExceeded as e:
+        stopped = f"{slug}: {e}"
+        done.append(slug)
+        raise
+    finally:
+        spend = slice_spend(root, [s for s, _ in plan if os.path.isdir(os.path.join(root, s))])
+        print_slice_spend(spend, args.max_spend_usd)
+        os.makedirs(root, exist_ok=True)
+        with open(os.path.join(root, "slice.json"), "w", encoding="utf-8") as f:
+            json.dump({"configurations": [s for s, _ in plan], "finished": done, "stopped": stopped,
+                       "spend_usd": spend, "cap_usd": args.max_spend_usd,
+                       "left_out": [] if args.upii_tuned_min_similarity is not None else ["upii-tuned"]},
+                      f, indent=2)
+    return spend
+
+
+# -- main -------------------------------------------------------------------------------
 async def amain(args) -> dict:
     lock = fetch.load_lock()
     harness_dir = fetch.HARNESS_DIR
     if fetch.harness_commit(harness_dir) != lock["harness"]["commit"]:
         raise SystemExit("pinned harness not fetched; run: python bench/memory/fetch.py")
-    sys.path.insert(0, harness_dir)
+    if harness_dir not in sys.path:
+        sys.path.insert(0, harness_dir)
     args.dataset_path = fetch.verify_dataset(args.benchmark, lock)
 
     out_dir = os.path.join(HERE, "results", args.name)
@@ -574,12 +1000,14 @@ async def amain(args) -> dict:
     os.makedirs(raw_dir, exist_ok=True)
 
     global SPEND
+    SPEND = None
     if not (is_ollama(args.answerer_url) and is_ollama(args.judge_url)):
         SPEND = Spend(os.path.join(out_dir, "spend.json"), args.max_spend_usd, args.untracked_spend_usd)
         print(f"spend guard on: cap ${args.max_spend_usd:.2f}; {SPEND.line()}", flush=True)
     answer_tokens = AnswerTokens(os.path.join(out_dir, "answer_tokens.json"))
     answerer = make_llm(args.answerer_model, args.answerer_url, args.thinking, record=answer_tokens,
                         role="answerer")
+    timer = CallTimer(answerer)
     judge = make_llm(args.judge_model, args.judge_url, args.thinking, role="judge")
     kwargs = {}
     if args.backend == "mem0_oss":
@@ -587,33 +1015,37 @@ async def amain(args) -> dict:
     if args.backend == "upii":
         kwargs = {"min_similarity": args.upii_min_similarity}
     backend = make_backend(args.backend, **kwargs)
+    token_counter()  # load the tokenizer before anything is timed
 
     started = datetime.now(timezone.utc)
+    load_start = load_average()
     t0 = time.monotonic()
     run_id = uuid.uuid4().hex[:8]
+    store_build: list = []
     async with backend:
-        if args.benchmark == "locomo":
-            results = await run_locomo(args, backend, answerer, judge, raw_dir, run_id)
-            metrics = locomo_metrics(results, args.cutoff_list) if results else {}
-        else:
-            results = await run_longmemeval(args, backend, answerer, judge, raw_dir, run_id)
-            metrics = longmemeval_metrics(results, args.cutoff_list) if results else {}
+        runner = run_locomo if args.benchmark == "locomo" else run_longmemeval
+        results = await runner(args, backend, answerer, judge, raw_dir, run_id, timer,
+                               answer_tokens, store_build)
+    metrics = cell_metrics(args.benchmark, results, args.cells) if results else {}
     wall = time.monotonic() - t0
     secs = [r.get("elapsed_s") for r in results if r.get("elapsed_s") is not None]
 
     summary = {
         "name": args.name, "benchmark": args.benchmark, "backend": args.backend,
-        "command": "python bench/memory/run.py " + " ".join(sys.argv[1:]),
+        "command": "python bench/memory/run.py " + " ".join(args.argv),
         "questions": len(results),
         "scope": (f"conversations {args.conversations}, max {args.max_questions} per conversation"
                   if args.benchmark == "locomo" else f"max {args.max_questions} questions"),
         "categories": args.categories if args.benchmark == "locomo" else None,
         "overall": overall_score(metrics), "metrics": metrics,
+        "cell_stats": cell_summary(results, args.cells),
+        "latency": latency_summary(results, store_build),
+        "load_average": {"start": load_start, "end": load_average()},
         "mean_seconds_per_question": round(sum(secs) / len(secs), 1) if secs else None,
         "wall_seconds": round(wall),
         "answerer": model_info(args.answerer_url, args.answerer_model),
         "judge": model_info(args.judge_url, args.judge_model),
-        "thinking": args.thinking, "top_k": args.top_k, "cutoffs": args.cutoff_list,
+        "thinking": args.thinking, "top_k": args.top_k,
         "spend": dict(SPEND.data, total_usd=round(SPEND.usd, 4)) if SPEND else None,
         "answer_prompt_tokens": answer_tokens.stats(),
         "context_guard_chars_per_token": CHARS_PER_TOKEN,
@@ -624,6 +1056,7 @@ async def amain(args) -> dict:
         "packages": package_versions(),
         "started": started.isoformat(timespec="seconds"),
         "finished": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        **run_settings(args),
     }
     print(f"report: {write_report(out_dir, summary)}")
     print("overall:", summary["overall"])
@@ -634,7 +1067,7 @@ def main(argv=None) -> int:
     logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
     args = parse_args(argv)
     try:
-        asyncio.run(amain(args))
+        asyncio.run(run_slice(args) if args.slice else amain(args))
     except BudgetExceeded as e:
         print(f"stopped: {e}. Saved questions are kept; spend is in spend.json.", file=sys.stderr)
         return 3

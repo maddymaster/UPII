@@ -16,6 +16,21 @@ Versions remain `0.x` until signed installers ship as `v1.0.0`.
 
 ### Added
 
+- `bench/memory`: context budgets instead of item cutoffs. Every backend except full history is
+  answered at token budgets of the memory block (1,000, 2,000, 4,000 and 8,000 tokens, headline
+  4,000), counted with one tokenizer (`o200k_base`, `tiktoken` pinned in
+  `bench/memory/requirements.txt`) for every backend: results are taken in rank order until the
+  first one that does not fit, then the harness sorts them by date. `mem0_oss` also answers at the
+  harness's original item cutoff (`--mem0-original-cutoff`, required, recorded in the run summary).
+  upii runs as "no threshold", "shipped (0.20)" (headline budget only) or "tuned"
+  (`--upii-row`). A `no_context` backend returns no memories. Latency: the upii store is built
+  before timing; retrieval time per question, answer-call time per call and load average at the
+  start and end are recorded, with retrieval p50/p95 in the report. `bench/memory/tables.py` writes
+  the result tables (every configuration and cell, every category, both judges for LoCoMo, tokens
+  per answer, retrieval time, bootstrap intervals, a link to each report) and refuses to write
+  them if any cell is missing. `run.py --slice` runs one conversation for every configuration under
+  one spend cap and prints the spend per configuration. `regrade.py` writes one folder per cell.
+  `--cutoffs` is removed.
 - Email connector (T-016): `.eml` parsing (`parse_eml`), and minimisation of sensitive fields in
   email bodies before they are returned. Passport, national ID and Aadhaar values are redacted,
   including `#` separators and dash-separated values (the label is kept). Card numbers are redacted: an unbroken 13-19 digit run always, a number
