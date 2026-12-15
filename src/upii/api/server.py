@@ -335,6 +335,107 @@ def _scores(r) -> Dict[str, float]:
     }
 
 
+def _response_location(loc, response_model):
+    """Sanitize a pydantic error ``loc`` against the route's response model.
+
+    Walks the declared response model structure to resolve each part of the location
+    against the actual schema.  Keeps integers (list indices), keeps "response" (the
+    pydantic root wrapper, always the first element), and replaces any dict-key / extra
+    key with ``<key>``. Once something becomes <key>, all subsequent non-integer parts
+    are also replaced so nothing data-derived leaks into logs or the 500 body.
+    """
+    import typing
+
+    def unwrap(tp):
+        """Strip Optional/Union wrapping to get the underlying type."""
+        origin = typing.get_origin(tp)
+        if origin in (typing.Union, type(None)):
+            args = typing.get_args(tp)
+            # Union may include NoneType; try each arg
+            for a in args:
+                if a is not type(None):
+                    return unwrap(a)
+            return tp
+        return tp
+
+    def resolve(loc, model_tp, idx=0):
+        """Walk the location against the model structure. Returns list of safe parts."""
+        out = []
+        # Get the origin/annotation for this type
+        origin = typing.get_origin(model_tp)
+        args = typing.get_args(model_tp)
+
+        while idx < len(loc):
+            part = loc[idx]
+
+            if isinstance(part, int):
+                out.append(str(part))
+                # If current type is a list/tuple, descend into item type
+                if origin in (list, tuple) or (hasattr(origin, '__origin__') and origin.__name__ in ('List', 'Tuple')):
+                    if args:
+                        model_tp = unwrap(args[0])
+                        origin = typing.get_origin(model_tp)
+                        args = typing.get_args(model_tp)
+                        idx += 1
+                        continue
+                out.append("<key>")
+                return out
+
+            # String part — could be a model field or a dict key
+            if isinstance(part, str):
+                # Check if this is the "response" root (always keep it)
+                if part == "response":
+                    out.append(part)
+                    idx += 1
+                    continue
+
+                # Find the fields of the current model type
+                fields = {}
+                if hasattr(model_tp, "__annotations__"):
+                    for fname, ftype in model_tp.__annotations__.items():
+                        fields[fname] = unwrap(ftype)
+
+                if part in fields:
+                    out.append(part)
+                    # Descend into the field's type
+                    model_tp = fields[part]
+                    origin = typing.get_origin(model_tp)
+                    args = typing.get_args(model_tp)
+                    idx += 1
+                    continue
+                elif hasattr(model_tp, "__annotations__"):
+                    # part is not a known field — extra key on a model with extra="forbid"
+                    out.append("<key>")
+                    return out
+                else:
+                    # No annotations on this type (dict, Any, etc.) — it's open data
+                    out.append("<key>")
+                    return out
+
+            # If we can't resolve further, everything after is <key>
+            while idx < len(loc):
+                p = loc[idx]
+                if isinstance(p, int):
+                    out.append(str(p))
+                else:
+                    out.append("<key>")
+                idx += 1
+            return out
+
+        return out
+
+    result = resolve(list(loc), response_model)
+
+    # If anything became <key>, clamp everything after it to <key> too
+    clamped = []
+    for part in result:
+        if "<key>" in clamped and part not in ("<key>",):
+            clamped.append("<key>")
+        else:
+            clamped.append(part)
+    return clamped
+
+
 def _gemini_key_configured() -> bool:
     key = getattr(config, "gemini_api_key", None)
     return bool(key and key not in ("", "YOUR_API_KEY"))
@@ -432,12 +533,14 @@ def create_app(allowed_hosts: Optional[List[str]] = None, instance: Optional[str
         # failing values (passages, paths), so neither the body nor the log gets it:
         # field locations only. Handled here, it is not re-raised to the server log.
         locs = []
-        for e in exc.errors():
-            loc = ".".join(str(p) for p in e.get("loc", ()))
-            if loc not in locs:
-                locs.append(loc)
-        shown = "; ".join(locs[:20]) + ("; ..." if len(locs) > 20 else "")
         route = request.scope.get("route")
+        response_model = getattr(route, "response_model", None) if route else None
+        for e in exc.errors():
+            parts = _response_location(e.get("loc", ()), response_model or _Response)
+            joined = ".".join(parts)
+            if joined not in locs:
+                locs.append(joined)
+        shown = "; ".join(locs[:20]) + ("; ..." if len(locs) > 20 else "")
         logger.error("Response did not match its model on %s %s at: %s", request.method,
                      getattr(route, "path", None) or "unmatched", shown)
         return error(500, "internal_error", f"Response did not match its declared model at: {shown}")

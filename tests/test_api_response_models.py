@@ -346,6 +346,7 @@ def test_live_422_bodies_validate_against_the_declared_schema(env):
 # --- a response that breaks its model: generic 500, no content in body or log --
 
 SECRET = "SECRET-PASSAGE alpha kickoff is on Monday"
+SECRETVALUE = "SECRETVALUE-7f3a"
 
 
 def _break_scores(monkeypatch):
@@ -381,11 +382,12 @@ def test_response_model_mismatch_is_a_generic_500(env, caplog, path, body, loc):
     out = resp.json()
     server.ErrorBody.model_validate(out)
     assert out["error"] == "internal_error"
-    assert loc + ".leak" in out["detail"] and loc + ".semantic" in out["detail"]
-    assert "SECRET" not in resp.text and "leak'" not in resp.text and "input" not in resp.text
+    # The dict key "leak" on Scores is replaced by <key>; the model field names are kept.
+    assert loc + ".<key>" in out["detail"] and loc + ".semantic" in out["detail"]
+    assert SECRET not in resp.text and "input" not in resp.text and "leak'" not in resp.text
     logged = "\n".join(r.getMessage() + (logging.Formatter().formatException(r.exc_info)
                                           if r.exc_info else "") for r in caplog.records)
-    assert "SECRET" not in logged
+    assert SECRET not in logged
     assert any(r.name == "upii.api" and loc in r.getMessage() for r in caplog.records)
 
 
@@ -404,3 +406,85 @@ def test_model_info_for_gemini_and_mock_validates():
     info = mock.model_info()
     assert info == {"name": "mock", "provider": "mock", "location": "local"}
     server.ModelInfo.model_validate(info)
+
+
+# --- a dict-key marker in response body or log never leaks --------------------
+
+def _break_scores_with_key(monkeypatch):
+    """Make every result's scores carry SECRETVALUE as a dict key, triggering a mismatch."""
+    from types import SimpleNamespace
+
+    from upii.analysis.search import SearchEngine
+
+    fake = SimpleNamespace(text=SECRET, doc_hash="d1", chunk_hash="c1", similarity=0.9,
+                           score=0.9, signals={"semantic": 0.5, "temporal": 0.3, "relational": 0.2})
+    monkeypatch.setattr(SearchEngine, "search",
+                        lambda self, q, limit=10, min_similarity=None: [fake])
+    monkeypatch.setattr(server, "_scores", lambda r: {SECRETVALUE: 0.5})
+
+
+def test_scores_extra_key_not_in_body_or_log(env, caplog):
+    import logging
+
+    tmp, monkeypatch = env
+    _setup(tmp, monkeypatch)
+    _break_scores_with_key(monkeypatch)
+    app = create_app()
+    caplog.set_level(logging.DEBUG)
+    resp = TestClient(app, base_url=BASE_URL).post("/search", json={"query": "alpha", "limit": 1})
+    assert resp.status_code == 500
+    body = resp.json()
+    server.ErrorBody.model_validate(body)
+    # Exact sanitised location must appear in both detail and log.
+    expected_loc = "response.results.0.scores.<key>"
+    assert expected_loc in body["detail"] and SECRETVALUE not in body["detail"]
+    assert SECRETVALUE not in resp.text
+    logged = "\n".join(r.getMessage() for r in caplog.records)
+    assert SECRETVALUE not in logged
+    assert any(r.name == "upii.api" and expected_loc in r.getMessage() for r in caplog.records)
+
+
+def test_ask_debug_scores_extra_key_not_in_body_or_log(env, caplog):
+    import logging
+
+    tmp, monkeypatch = env
+    _setup(tmp, monkeypatch)
+    _break_scores_with_key(monkeypatch)
+    app = create_app()
+    caplog.set_level(logging.DEBUG)
+    resp = TestClient(app, base_url=BASE_URL).post("/ask", json={
+        "question": "alpha", "no_answer": True, "debug": True})
+    assert resp.status_code == 500
+    body = resp.json()
+    server.ErrorBody.model_validate(body)
+    expected_loc = "response.sources.0.scores.<key>"
+    assert expected_loc in body["detail"] and SECRETVALUE not in body["detail"]
+    assert SECRETVALUE not in resp.text
+    logged = "\n".join(r.getMessage() for r in caplog.records)
+    assert SECRETVALUE not in logged
+    assert any(r.name == "upii.api" and expected_loc in r.getMessage() for r in caplog.records)
+
+
+def _break_weights_with_key(monkeypatch):
+    """Make SearchResponse.weights carry SECRETVALUE as a dict key whose value cannot coerce to float."""
+    monkeypatch.setattr(server.config, "fusion_weights", lambda: {SECRETVALUE: "not-a-float"})
+
+
+def test_weights_extra_key_not_in_body_or_log(env, caplog):
+    import logging
+
+    tmp, monkeypatch = env
+    _setup(tmp, monkeypatch)
+    _break_weights_with_key(monkeypatch)
+    app = create_app()
+    caplog.set_level(logging.DEBUG)
+    resp = TestClient(app, base_url=BASE_URL).post("/search", json={"query": "alpha", "limit": 1})
+    assert resp.status_code == 500
+    body = resp.json()
+    server.ErrorBody.model_validate(body)
+    expected_loc = "response.weights.<key>"
+    assert expected_loc in body["detail"] and SECRETVALUE not in body["detail"]
+    assert SECRETVALUE not in resp.text
+    logged = "\n".join(r.getMessage() for r in caplog.records)
+    assert SECRETVALUE not in logged
+    assert any(r.name == "upii.api" and expected_loc in r.getMessage() for r in caplog.records)
