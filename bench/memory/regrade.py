@@ -14,7 +14,8 @@ the saved answer are sent to the judge.
     # a fixed random sample of gradings as CSV, for hand-checking
     python bench/memory/regrade.py --run locomo-full-gpt4omini --sample 50 --seed 7 --sample-csv out.csv
 
-Writes results/<run>/regrade-<prompt>/summary.json and grades.jsonl.
+Writes results/<run>/regrade-<prompt>-<judge model>-<cell>/summary.json and grades.jsonl,
+one folder per cell (--cutoff), which tables.py reads as the paper judge's column.
 """
 
 from __future__ import annotations
@@ -199,7 +200,8 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--run", required=True, help="results folder of a finished run")
     ap.add_argument("--prompt", default="mem0-paper", choices=sorted(PROMPTS))
-    ap.add_argument("--cutoff", default=None, help="cutoff key in the raw files (default: the first)")
+    ap.add_argument("--cutoff", default=None,
+                    help="cell to re-grade, e.g. budget_4000 or original_top_200 (default: the first)")
     ap.add_argument("--judge-model", default="gpt-4o-mini")
     ap.add_argument("--judge-url", default="openai")
     ap.add_argument("--estimate", action="store_true", help="print the cost estimate and exit")
@@ -225,7 +227,9 @@ def main(argv=None) -> int:
         return 0
 
     url = runner.resolve_url(args.judge_url)
-    out_dir = os.path.join(run_dir, f"regrade-{args.prompt}-{args.judge_model.replace(':', '_')}")
+    # One folder per cell, so every cell of a run can be re-graded side by side.
+    out_dir = os.path.join(run_dir, f"regrade-{args.prompt}-{args.judge_model.replace(':', '_')}"
+                                    f"-{rows[0]['cutoff']}")
     os.makedirs(out_dir, exist_ok=True)
     if not runner.is_ollama(url):
         runner.SPEND = runner.Spend(os.path.join(out_dir, "spend.json"), args.max_spend_usd)

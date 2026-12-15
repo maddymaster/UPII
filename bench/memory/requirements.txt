@@ -10,6 +10,8 @@ pydantic==2.14.4
 python-dotenv==1.2.4
 requests==2.34.2
 tqdm==4.70.1
+# one tokenizer (o200k_base) for the context budgets of every backend:
+tiktoken==0.14.0
 # mem0_oss backend only (Mem0 open source, in process; telemetry is switched off by the backend):
 mem0ai==2.2.1
 qdrant-client==1.20.0

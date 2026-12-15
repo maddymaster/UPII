@@ -1,14 +1,15 @@
 """upii backend: each benchmark user gets its own temporary upii store.
 
-Turns are buffered per session (one ``add`` timestamp = one session). Before the
+Turns are buffered per session (one ``add`` timestamp = one session). In ``prepare``
+(which the runner calls before it starts timing searches), or at the latest before the
 first search for a user, each session becomes one upii Document
 ("(date) Speaker: text" lines), and goes through upii's production ingest path
 (``ingest_document``: RecursiveChunker, MiniLM embeddings, SQLite + LanceDB).
 Search is upii's ``SearchEngine.search`` with the configured fusion weights.
 
-``min_similarity`` defaults to None (no threshold) so the harness's top-k cutoffs
-compare like for like with the other backends; pass a value to measure upii's
-abstention threshold as shipped.
+``min_similarity`` defaults to None (no threshold), so the context budgets compare
+like for like with the other backends; pass a value to measure upii's abstention
+threshold (the shipped one, or a tuned one).
 
 upii's config is a process-wide singleton, so users are handled one at a time.
 ``run.py`` goes through conversations sequentially and has no concurrency option, so
@@ -85,6 +86,11 @@ class UpiiBackend(BaseBackend):
         self.flushed.add(user_id)
 
     # -- backend API -----------------------------------------------------------
+    def prepare(self, user_id: str) -> None:
+        """Ingest the buffered sessions now, before any search is timed."""
+        if self.turns.get(user_id):
+            self._flush(user_id)
+
     def _add(self, user_id: str, new_turns: list[dict]) -> None:
         # A late add after a search would need a re-flush; the harness never does that.
         self.flushed.discard(user_id)
