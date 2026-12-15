@@ -40,8 +40,8 @@ def msgs(*texts):
 
 
 # -- shared interface -------------------------------------------------------------
-def test_backend_names_are_the_four_planned():
-    assert BACKENDS == ("full_history", "vector", "mem0_oss", "upii")
+def test_backend_names_are_the_planned_ones():
+    assert BACKENDS == ("full_history", "vector", "mem0_oss", "upii", "no_context")
     with pytest.raises(ValueError):
         make_backend("nope")
 
@@ -239,10 +239,11 @@ def test_strict_raises_on_failed_calls_instead_of_scoring_wrong():
     assert run(good.judge_yes_no("q")) == (False, "no")
 
 
-def test_default_cutoff_is_unlimited_only_for_full_history():
+def test_full_history_is_the_one_unbudgeted_cell():
     import run as runner
-    assert runner.parse_args(["--name", "x"]).cutoff_list == [runner.UNLIMITED]
-    assert runner.parse_args(["--name", "x", "--backend", "vector"]).cutoff_list == [10, 20, 50, 200]
+    assert runner.parse_args(["--name", "x"]).cells == ["all"]
+    assert runner.parse_args(["--name", "x", "--backend", "vector"]).cells == [
+        f"budget_{b}" for b in runner.TOKEN_BUDGETS]
     assert runner.parse_args(["--name", "x", "--judge-url", "openai"]).judge_url == runner.OPENAI_URL
 
 

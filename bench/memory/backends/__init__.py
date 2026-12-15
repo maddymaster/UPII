@@ -16,7 +16,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any
 
-BACKENDS = ("full_history", "vector", "mem0_oss", "upii")
+BACKENDS = ("full_history", "vector", "mem0_oss", "upii", "no_context")
 
 
 def iso_at(timestamp: int | float | None, offset_s: int = 0) -> str:
@@ -46,6 +46,10 @@ class BaseBackend:
         return None
 
     async def get_user_profile(self, user_id: str) -> None:
+        return None
+
+    def prepare(self, user_id: str) -> None:
+        """Build whatever the first search would otherwise build, so it is not timed."""
         return None
 
     def _record(self, messages: list[dict], user_id: str, timestamp) -> list[dict]:
@@ -94,4 +98,7 @@ def make_backend(name: str, **kwargs: Any) -> BaseBackend:
     if name == "upii":
         from .upii import UpiiBackend
         return UpiiBackend(**kwargs)
+    if name == "no_context":
+        from .no_context import NoContextBackend
+        return NoContextBackend()
     raise ValueError(f"unknown backend {name!r}; choose from {', '.join(BACKENDS)}")
