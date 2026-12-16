@@ -166,6 +166,8 @@ Versions remain `0.x` until signed installers ship as `v1.0.0`.
 
 ### Fixed
 
+- Vector store maintenance: `run_maintenance(offline=True)` refuses to run while `upii serve` is running for the same memory folder, because removing every old version breaks searches still reading one. The default mode (5-minute grace period) is the one to use with a server running (T-087).
+
 - `upii ask` / `upii search` no longer create a store in an empty folder. A check at the CLI entry point now returns early with a clear message when `upii.db` is absent, instead of letting `SearchEngine()` and `LocalVectorStore()` create files as a side effect (T-053).
 
 - `upii ask` and the overlay no longer show Markdown bold markers: "**15 December 2025**" is shown
