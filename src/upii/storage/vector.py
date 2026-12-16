@@ -164,6 +164,23 @@ class LocalVectorStore:
             "count": len(table)
         }
 
+    @staticmethod
+    def _server_running() -> bool:
+        """True if a live ``upii serve`` has written its discovery file into the
+        memory folder (the folder of ``config.db_path``, as ``upii serve`` uses)."""
+        import json
+        import os
+
+        from upii.cli import SERVE_FILE, _pid_alive
+
+        folder = os.path.dirname(os.path.abspath(config.db_path))
+        try:
+            with open(os.path.join(folder, SERVE_FILE)) as fh:
+                pid = int(json.load(fh)["pid"])
+        except (OSError, ValueError, TypeError, KeyError):
+            return False
+        return _pid_alive(pid)
+
     def run_maintenance(self, offline: bool = False) -> Dict[str, Any]:
         """Run LanceDB table maintenance (compaction + old-version cleanup).
 
@@ -176,11 +193,23 @@ class LocalVectorStore:
                 runs where no concurrent readers exist. Default: a 5-minute grace
                 period protects in-progress reads.
 
+        offline=True refuses to run (error ``"server_running"``, nothing changed)
+        while a live ``upii serve`` has a discovery file in this memory folder:
+        it would delete versions that the server's requests may still be reading.
+
         Returns ``{"versions_before": int, "versions_after": int, "error": str | None}``.
         """
         import logging
 
         logger = logging.getLogger("upii.vector")
+        if offline and self._server_running():
+            logger.warning(
+                "Offline vector maintenance refused: a upii serve is running for this "
+                "memory folder. Stop it (or remove a stale .upii_serve.json), or run "
+                "maintenance without offline mode."
+            )
+            return {"versions_before": 0, "versions_after": 0, "error": "server_running"}
+
         table = self._get_table()
         if table is None:
             return {"versions_before": 0, "versions_after": 0, "error": None}
