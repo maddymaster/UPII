@@ -166,7 +166,7 @@ Versions remain `0.x` until signed installers ship as `v1.0.0`.
 
 ### Fixed
 
-- Vector store maintenance: `run_maintenance(offline=True)` refuses to run while `upii serve` is running for the same memory folder, because removing every old version breaks searches still reading one. The default mode (5-minute grace period) is the one to use with a server running (T-087).
+- Vector store maintenance: `run_maintenance(offline=True)` removes every old version at once, which breaks searches still reading one. It now runs only when no other process has the store open through UPII: every process that opens the store (`upii serve`, the MCP server, the overlay, the watcher, the CLI) holds a lock file in the store folder, offline maintenance refuses (`store_in_use`) while any is held, and `upii serve` does not start if it cannot take its lock. This works wherever `db_path` points and without the discovery file. Not covered: readers in the maintenance process itself, tools that open the LanceDB folder directly, network file systems, and a store folder that is read-only for the account running UPII (opened without a lock; offline maintenance from that account refuses it). The default mode (5-minute grace period) is the one to use while other processes run. See docs/vector_maintenance.md (T-087).
 
 - `upii ask` / `upii search` no longer create a store in an empty folder. A check at the CLI entry point now returns early with a clear message when `upii.db` is absent, instead of letting `SearchEngine()` and `LocalVectorStore()` create files as a side effect (T-053).
 
