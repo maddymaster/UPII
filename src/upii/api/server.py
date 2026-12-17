@@ -29,6 +29,7 @@ import os
 import re
 import threading
 import uuid
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Dict, List, Optional
 
@@ -168,7 +169,21 @@ def create_app(allowed_hosts: Optional[List[str]] = None, instance: Optional[str
     origins = _env_list("UPII_ALLOWED_ORIGINS")
     hosts = set(LOOPBACK_HOSTS + (allowed_hosts or []) + _env_list("UPII_ALLOWED_HOSTS"))
 
-    app = FastAPI(title="UPII local API", version=__version__)
+    @asynccontextmanager
+    async def lifespan(_app):
+        # Register as a reader of the vector store before serving, so offline
+        # maintenance refuses while this server runs. Fails closed: no lock, no start.
+        from upii.core.errors import StorageError
+        from upii.storage.vector import register_reader
+
+        try:
+            register_reader(config.vector_store_path)
+        except StorageError as e:
+            logging.getLogger("upii.api").error("Not starting the UPII API: %s", e)
+            raise
+        yield
+
+    app = FastAPI(title="UPII local API", version=__version__, lifespan=lifespan)
 
     write_lock = threading.Lock()  # one writer at a time into SQLite + LanceDB
     jobs: Dict[str, Dict] = {}
