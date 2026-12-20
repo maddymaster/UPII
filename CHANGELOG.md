@@ -24,9 +24,8 @@ Versions remain `0.x` until signed installers ship as `v1.0.0`.
   label (invoice, order, version, ID, room, ISBN, account no, part number, ZIP, ZIP+4, ref,
   ticket, PO) is kept. Email
   addresses and URLs in the body are redacted.
-- Calendar connector (T-016): `CalendarConnector(staging_mode=True)` sends parsed events to
-  `staging.db` (the approval inbox) instead of `upii.db`. The default, `staging_mode=False`, still
-  writes to `upii.db`; where consent is enforced for calendars is still open.
+- Calendar connector (T-016): parsed events can be sent to `staging.db` (the approval inbox)
+  instead of `upii.db`. Since T-098 this is the default; see Changed.
 - Synthetic connector fixtures under `tests/fixtures/ambient/` (Apple/Google/Outlook-style `.ics`,
   `.mbox`, `.eml`) and connector tests (T-016).
 - Local usage metrics (T-037): `MetricsCollector.track_latency(action, ms)` and
@@ -114,6 +113,15 @@ Versions remain `0.x` until signed installers ship as `v1.0.0`.
 
 ### Changed
 
+- **Behaviour change.** Calendar connector events are staged for approval by default (T-098).
+  `CalendarConnector()` writes parsed events to `staging.db` and the approval inbox, not to
+  `upii.db`. Approving one (`upii inbox`, `POST /inbox/{id}/approve`) writes it to
+  `calendar_events`, where time-based ranking reads it, and indexes it as searchable text, one
+  document per event. Approving twice, or staging the same file again, adds no duplicate.
+  Rejecting one writes nothing to `upii.db` or the vector store. To write events directly to
+  `upii.db` without the inbox, pass `CalendarConnector(direct_write=True)`. `staging_mode` is a
+  deprecated alias: `staging_mode=True` behaves like the default, and `staging_mode=False` raises
+  `ValueError`. Events already in `upii.db` are kept; there is no migration.
 - Calendar connector parsing (T-016): RFC 5545 line unfolding, `TZID` and `VALUE=DATE` dates,
   `ATTENDEE` with `CN` and `mailto`, and `VFREEBUSY` blocks skipped. Parsed events and staged content
   keep only `SUMMARY`, `DTSTART`, `DTEND` and `ATTENDEE` (plus the `UID` and `TZID` ids);

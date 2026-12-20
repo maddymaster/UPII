@@ -81,8 +81,21 @@ def approve_event(stg: StagingDB, target: Dict) -> InboxResult:
     except Exception:
         metadata = {}
     ext = os.path.splitext(sdoc["file_path"])[1].lower().replace(".", "") or "note"
+    doc_path = sdoc["file_path"]
+
+    # A staged calendar event also goes to calendar_events, where the temporal signal
+    # reads it. One .ics file stages one item per event, so each event gets its own
+    # document path: otherwise approving the second event would replace the first
+    # event's chunks as an edit of the same file.
+    calendar_event_id = None
+    if metadata.get("source_type") == "calendar":
+        from upii.ambient.calendar_connector import promote_staged_event
+
+        calendar_event_id = promote_staged_event(metadata, sdoc["file_path"], db)
+        doc_path = f"{sdoc['file_path']}#{calendar_event_id}"
+
     doc = Document(
-        path=sdoc["file_path"],
+        path=doc_path,
         content_hash=sdoc["content_hash"],
         content=sdoc["parsed_content"],
         created_at=datetime.now(),
@@ -102,12 +115,15 @@ def approve_event(stg: StagingDB, target: Dict) -> InboxResult:
     stg.update_event_status(target["event_id"], "approved")
     if sdoc.get("staging_id"):
         stg.update_staging_status(sdoc["staging_id"], "approved")
-    stg.log_audit("inbox", "approve", {
+    details = {
         "event_id": target["event_id"],
         "file_path": sdoc["file_path"],
         "chunks": len(chunks),
         "tasks": len(tasks),
-    })
+    }
+    if calendar_event_id is not None:
+        details["calendar_event_id"] = calendar_event_id
+    stg.log_audit("inbox", "approve", details)
 
     try:
         from upii.analysis.metrics import MetricsCollector

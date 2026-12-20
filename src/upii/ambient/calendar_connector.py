@@ -2,6 +2,7 @@ import os
 import re
 import datetime
 import uuid
+import warnings
 from typing import List, Dict, Generator, Optional
 from upii.core.logger import logger
 from upii.ambient.storage import StagingDB
@@ -21,16 +22,41 @@ class CalendarConnector:
     Parses .ics files and extracts event metadata.
     Keeps: SUMMARY, DTSTART, DTEND, ATTENDEE (plus UID and TZID as technical ids).
     Drops: LOCATION, DESCRIPTION, ATTACH (no durable write of those fields).
-    Routes through StagingDB when *staging_mode* is True.
+
+    By default every parsed event goes to staging.db and waits in the approval inbox;
+    approving it (upii.ambient.inbox.approve_event) writes it to upii.db. Only
+    ``direct_write=True`` writes events straight to upii.db, skipping the inbox.
+    ``staging_mode`` is a deprecated alias kept for old callers: ``True`` is the default
+    behaviour, ``False`` raises ValueError (use ``direct_write=True``).
     """
 
-    def __init__(self, staging_mode: bool = False):
-        self._staging = StagingDB() if staging_mode else None
-        if self._staging is not None:
+    def __init__(self, staging_mode: Optional[bool] = None, *, direct_write: bool = False):
+        if staging_mode is not None:
+            if not staging_mode:
+                raise ValueError(
+                    "CalendarConnector(staging_mode=False) no longer writes directly to upii.db. "
+                    "Pass direct_write=True to skip the approval inbox."
+                )
+            if direct_write:
+                raise ValueError("staging_mode=True and direct_write=True contradict each other.")
+            warnings.warn(
+                "CalendarConnector(staging_mode=True) is deprecated: staging is the default.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+        self.direct_write = bool(direct_write)
+        # Opened on the first staged event, so constructing a connector writes nothing.
+        self._staging: Optional[StagingDB] = None
+
+    def _staging_db(self) -> StagingDB:
+        if self._staging is None:
+            self._staging = StagingDB()
             self._staging.init_db()
+        return self._staging
 
     def process_file(self, file_path: str) -> int:
-        """Parses an ICS file and saves events. Returns count."""
+        """Parses an ICS file and stages its events (or writes them, with direct_write).
+        Returns the number of events handled."""
         if not os.path.exists(file_path):
             logger.error(f"Calendar file not found: {file_path}")
             return 0
@@ -44,14 +70,14 @@ class CalendarConnector:
 
             for event in events:
                 event["source_file"] = os.path.basename(file_path)
-                if self._staging is not None:
-                    self._route_to_staging(event, file_path)
-                else:
+                if self.direct_write:
                     from upii.storage.db import DB
 
                     db = DB()
                     db.init_db()
                     db.add_calendar_event(event)
+                else:
+                    self._route_to_staging(event, file_path)
                 count += 1
 
             logger.info(f"Parsed {count} calendar events from {file_path}")
@@ -62,7 +88,8 @@ class CalendarConnector:
 
     def _route_to_staging(self, event: Dict, file_path: str) -> None:
         """Write a parsed calendar event to the staging inbox instead of LTM."""
-        event_id = self._staging.add_event("created", file_path)
+        staging = self._staging_db()
+        event_id = staging.add_event("created", file_path)
         attendees_str = ", ".join(event.get("participants", []))
         meta = {
             "summary": event["title"],
@@ -81,7 +108,7 @@ class CalendarConnector:
         content_hash = __import__("hashlib").sha256(
             content.encode("utf-8")
         ).hexdigest()
-        self._staging.add_staging_doc(
+        staging.add_staging_doc(
             source_event_id=event_id,
             file_path=file_path,
             content=content,
@@ -234,3 +261,25 @@ class CalendarConnector:
                 f"T{clean[9:11]}:{clean[11:13]}:{clean[13:]}"
             )
         return f"{date_str[:4]}-{date_str[4:6]}-{date_str[6:]}T00:00:00"
+
+
+def promote_staged_event(metadata: Dict, file_path: str, db) -> str:
+    """Write an approved staged calendar event to upii.db (calendar_events).
+
+    Rebuilds the row a direct write would produce from the staged metadata: the same
+    deterministic event id, so approving twice (or staging the same file twice)
+    replaces the row instead of adding one. Returns the event id.
+    """
+    title = metadata.get("summary") or "Untitled Event"
+    start = metadata.get("start_time") or ""
+    attendees = metadata.get("attendees") or ""
+    event = {
+        "event_id": CalendarConnector._make_event_id(title, start),
+        "title": title,
+        "start_time": start,
+        # calendar_events.end_time is NOT NULL; an event without DTEND ends when it starts.
+        "end_time": metadata.get("end_time") or start,
+        "participants": [a for a in attendees.split(", ") if a],
+        "source_file": os.path.basename(file_path),
+    }
+    return db.add_calendar_event(event)

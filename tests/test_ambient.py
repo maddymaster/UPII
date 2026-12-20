@@ -291,7 +291,7 @@ def test_calendar_parser_vfreebusy_ignored():
 
 
 def test_calendar_parser_vfreebusy_staging_no_orphan(tmp_path):
-    """Staging mode leaves no orphan row for VFREEBUSY blocks."""
+    """Staging (the default) leaves no orphan row for VFREEBUSY blocks."""
     from upii.ambient.calendar_connector import CalendarConnector
     from upii.core.config import config
 
@@ -299,7 +299,7 @@ def test_calendar_parser_vfreebusy_staging_no_orphan(tmp_path):
     old_staging = config.staging_db_path
     config.staging_db_path = staging_path
     try:
-        cc = CalendarConnector(staging_mode=True)
+        cc = CalendarConnector()
         # Build a mini fixture with ONLY VFREEBUSY
         vfb_ics = (
             "BEGIN:VCALENDAR\r\n"
@@ -392,7 +392,7 @@ def test_email_no_durable_write_before_approval(tmp_path, monkeypatch):
 
 
 def test_calendar_stages_via_sdb(tmp_path, monkeypatch):
-    """process_file in staging mode writes to staging.db and not to upii.db."""
+    """process_file stages by default: it writes to staging.db and not to upii.db."""
     from upii.ambient.calendar_connector import CalendarConnector
     from upii.core.config import config
 
@@ -401,7 +401,7 @@ def test_calendar_stages_via_sdb(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "db_path", db_path)
     monkeypatch.setattr(config, "staging_db_path", staging_path)
 
-    cc = CalendarConnector(staging_mode=True)
+    cc = CalendarConnector()
     count = cc.process_file(os.path.join(_FIXTURES, "events.ics"))
     assert count == 3
 
@@ -431,7 +431,7 @@ def test_calendar_staged_content_has_only_documented_fields(tmp_path, monkeypatc
     monkeypatch.setattr(config, "db_path", str(tmp_path / "upii.db"))
     monkeypatch.setattr(config, "staging_db_path", staging_path)
 
-    CalendarConnector(staging_mode=True).process_file(os.path.join(_FIXTURES, "events.ics"))
+    CalendarConnector().process_file(os.path.join(_FIXTURES, "events.ics"))
 
     conn = sqlite3.connect(staging_path)
     try:
@@ -494,3 +494,28 @@ def test_grouped_number_failing_luhn_is_kept():
 
     body = "Ref 1234 5678 9012 3456 done."
     assert _minimise_sensitive(body) == body
+
+
+def test_calendar_staging_mode_is_a_deprecated_alias(tmp_path, monkeypatch):
+    """staging_mode=True still stages (with a DeprecationWarning); staging_mode=False
+    no longer writes directly and points to direct_write=True."""
+    from upii.ambient.calendar_connector import CalendarConnector
+    from upii.core.config import config
+
+    db_path = str(tmp_path / "upii.db")
+    staging_path = str(tmp_path / "staging.db")
+    monkeypatch.setattr(config, "db_path", db_path)
+    monkeypatch.setattr(config, "staging_db_path", staging_path)
+
+    with pytest.warns(DeprecationWarning):
+        cc = CalendarConnector(staging_mode=True)
+    assert cc.process_file(os.path.join(_FIXTURES, "events.ics")) == 3
+    assert _row_counts(staging_path, _STAGING_TABLES)["staging_docs"] == 3
+
+    with pytest.raises(ValueError, match="direct_write=True"):
+        CalendarConnector(staging_mode=False)
+    with pytest.raises(ValueError):
+        CalendarConnector(staging_mode=True, direct_write=True)
+    assert _row_counts(db_path, _DURABLE_TABLES) == {
+        "calendar_events": 0, "events": 0, "documents": 0,
+    }
