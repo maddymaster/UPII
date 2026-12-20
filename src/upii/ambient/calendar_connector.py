@@ -90,12 +90,14 @@ class CalendarConnector:
         """Write a parsed calendar event to the staging inbox instead of LTM."""
         staging = self._staging_db()
         event_id = staging.add_event("created", file_path)
-        attendees_str = ", ".join(event.get("participants", []))
+        participants = list(event.get("participants", []))
+        attendees_str = ", ".join(participants)
         meta = {
             "summary": event["title"],
             "start_time": str(event["start_time"]),
             "end_time": str(event["end_time"]) if event["end_time"] else "",
-            "attendees": attendees_str,
+            # A list, so approval rebuilds the participants exactly (a name may contain ", ").
+            "attendees": participants,
             "ical_uid": event.get("ical_uid", ""),
             "source_type": "calendar",
         }
@@ -103,7 +105,7 @@ class CalendarConnector:
             f"SUMMARY: {meta['summary']}\n"
             f"DTSTART: {meta['start_time']}\n"
             f"DTEND: {meta['end_time']}\n"
-            f"ATTENDEES: {meta['attendees']}"
+            f"ATTENDEES: {attendees_str}"
         )
         content_hash = __import__("hashlib").sha256(
             content.encode("utf-8")
@@ -266,20 +268,25 @@ class CalendarConnector:
 def promote_staged_event(metadata: Dict, file_path: str, db) -> str:
     """Write an approved staged calendar event to upii.db (calendar_events).
 
-    Rebuilds the row a direct write would produce from the staged metadata: the same
-    deterministic event id, so approving twice (or staging the same file twice)
-    replaces the row instead of adding one. Returns the event id.
+    Builds exactly the row a direct write (direct_write=True) of the same event would
+    write: the same deterministic event id, so approving twice (or staging the same file
+    twice) replaces the row instead of adding one. Nothing is filled in that a direct write
+    would not have: an event with no end time is passed on with end_time None, and, like a
+    direct write, fails on calendar_events' NOT NULL constraint and stores no row.
+    Returns the event id.
     """
-    title = metadata.get("summary") or "Untitled Event"
+    title = metadata.get("summary", "Untitled Event")
     start = metadata.get("start_time") or ""
-    attendees = metadata.get("attendees") or ""
+    attendees = metadata.get("attendees") or []
+    if isinstance(attendees, str):
+        # Items staged before attendees were kept as a list: a comma-joined string.
+        attendees = [a for a in attendees.split(", ") if a]
     event = {
         "event_id": CalendarConnector._make_event_id(title, start),
         "title": title,
         "start_time": start,
-        # calendar_events.end_time is NOT NULL; an event without DTEND ends when it starts.
-        "end_time": metadata.get("end_time") or start,
-        "participants": [a for a in attendees.split(", ") if a],
+        "end_time": metadata.get("end_time") or None,
+        "participants": list(attendees),
         "source_file": os.path.basename(file_path),
     }
     return db.add_calendar_event(event)
