@@ -2,8 +2,12 @@
 
 Acceptance: every ambient source (watcher, calendar, email) must route through
 the staging + approval pipeline before reaching durable memory (upii.db /
-vector store). If a test exposes a leak, keep the failing test as evidence and
-block the task — do not fix the engine code.
+vector store).
+
+The calendar leak these tests found under T-017 (CalendarConnector wrote straight to
+upii.db) is fixed under T-098: the connector stages by default, approval writes the
+event to calendar_events and indexes it, rejection writes nothing, and only
+CalendarConnector(direct_write=True) skips the inbox.
 """
 import os
 import tempfile
@@ -302,19 +306,16 @@ def test_reject_keeps_out_of_durable(env):
 
 
 # ---------------------------------------------------------------------------
-# Test 4: CalendarConnector writes directly to durable DB (KNOWN BUG — expect FAIL)
+# Test 4: CalendarConnector stages by default (T-017 finding, fixed in T-098)
 # ---------------------------------------------------------------------------
 
 
 def test_calendar_connector_does_not_skip_inbox(env):
     """Calendar events must NOT reach upii.db without going through staging + approval.
 
-    WARNING: This test expects the *current* broken behavior where
-    ``CalendarConnector.process_file()`` writes straight to upii.db,
-    bypassing the staging inbox entirely.
-
-    Per T-017 scope: if this test fails (finds a leak), keep it as evidence
-    and block the task — do NOT fix CalendarConnector.
+    ``CalendarConnector()`` with no arguments stages every event in staging.db and the
+    approval inbox. Under T-017 this test failed: the connector wrote straight to
+    upii.db. Since T-098 only ``direct_write=True`` writes directly.
     """
     from upii.ambient.calendar_connector import CalendarConnector
     import sqlite3
@@ -498,3 +499,248 @@ def test_durable_db_isolation(env):
         )
     finally:
         watcher.stop()
+
+
+# ---------------------------------------------------------------------------
+# T-098: staged calendar events through the approval inbox
+# ---------------------------------------------------------------------------
+
+_ICS_FIXTURES = os.path.join(os.path.dirname(__file__), "fixtures", "ambient")
+
+
+class _HashModel:
+    """Stands in for the SentenceTransformer behind Embedder (offline, deterministic)."""
+
+    DIM = 8
+
+    def _vec(self, text):
+        import hashlib
+        import numpy as np
+        d = hashlib.sha256(text.encode("utf-8")).digest()
+        v = np.array([d[i] / 255.0 for i in range(self.DIM)])
+        return list(v / np.linalg.norm(v))
+
+    def encode(self, texts, **_):
+        import numpy as np
+        if isinstance(texts, str):
+            return np.array(self._vec(texts))
+        return np.array([self._vec(t) for t in texts])
+
+
+@pytest.fixture
+def cal(tmp_path, monkeypatch):
+    """Every store in tmp_path, a hash embedder, and a copy of multi.ics (2 events)."""
+    import shutil
+    from upii.analysis.embeddings import Embedder
+    from upii.core.config import config
+
+    data = tmp_path / "data"
+    data.mkdir()
+    monkeypatch.chdir(data)
+    monkeypatch.setattr(Embedder, "_instance", _HashModel())
+    monkeypatch.setattr(config, "db_path", str(data / "upii.db"))
+    monkeypatch.setattr(config, "staging_db_path", str(data / "staging.db"))
+    monkeypatch.setattr(config, "vector_store_path", str(data / "vectors"))
+    ics = tmp_path / "calendar" / "multi.ics"
+    ics.parent.mkdir()
+    shutil.copy(os.path.join(_ICS_FIXTURES, "multi.ics"), ics)
+    return {"data": data, "ics": ics, "durable": data / "upii.db",
+            "staging": data / "staging.db", "vectors": data / "vectors"}
+
+
+def _durable_counts(db_file):
+    import sqlite3
+    out = {"calendar_events": 0, "documents": 0, "chunks": 0}
+    if not os.path.exists(db_file):
+        return out
+    conn = sqlite3.connect(str(db_file))
+    try:
+        names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        for t in out:
+            if t in names:
+                out[t] = conn.execute(f"SELECT COUNT(*) FROM [{t}]").fetchone()[0]
+    finally:
+        conn.close()
+    return out
+
+
+def _calendar_rows(db_file):
+    import json
+    import sqlite3
+    conn = sqlite3.connect(str(db_file))
+    try:
+        rows = conn.execute(
+            "SELECT event_id, title, start_time, end_time, participants, source_file "
+            "FROM calendar_events ORDER BY start_time").fetchall()
+    finally:
+        conn.close()
+    return [(e, t, s, en, json.loads(p), f) for e, t, s, en, p, f in rows]
+
+
+def _vector_rows(path):
+    if not os.path.exists(path):
+        return 0
+    import lancedb
+    db = lancedb.connect(str(path))
+    names = db.table_names()
+    return sum(db.open_table(n).count_rows() for n in names)
+
+
+def _expected_rows(ics):
+    """The rows a direct write of *ics* produces: the reference for an approval."""
+    from upii.ambient.calendar_connector import CalendarConnector
+    rows = []
+    for e in CalendarConnector().parse_to_items(str(ics)):
+        rows.append((e["event_id"], e["title"], e["start_time"], e["end_time"] or e["start_time"],
+                     e["participants"], os.path.basename(str(ics))))
+    return sorted(rows, key=lambda r: r[2])
+
+
+def test_calendar_default_stages_and_constructor_writes_nothing(cal):
+    from upii.ambient.calendar_connector import CalendarConnector
+    from upii.ambient.inbox import list_pending
+    from upii.ambient.storage import StagingDB
+
+    connector = CalendarConnector()
+    assert not cal["staging"].exists() and not cal["durable"].exists()
+
+    assert connector.process_file(str(cal["ics"])) == 2
+    pending = list_pending(StagingDB())
+    assert len(pending) == 2
+    assert all(p["file_path"] == str(cal["ics"]) and p["content_hash"] for p in pending)
+    assert _durable_counts(cal["durable"]) == {"calendar_events": 0, "documents": 0, "chunks": 0}
+    assert _vector_rows(cal["vectors"]) == 0
+
+
+def test_calendar_approve_writes_calendar_events_and_indexes(cal):
+    from upii.ambient.calendar_connector import CalendarConnector
+    from upii.ambient.inbox import APPROVED, approve_event, list_pending
+    from upii.ambient.storage import StagingDB
+    from upii.storage.db import DB
+
+    CalendarConnector().process_file(str(cal["ics"]))
+    stg = StagingDB()
+    for target in list_pending(stg):
+        res = approve_event(stg, target)
+        assert res.outcome == APPROVED and res.chunks >= 1 and res.content_hash
+
+    # Same rows as a direct write, where the temporal signal reads them.
+    assert _calendar_rows(cal["durable"]) == _expected_rows(cal["ics"])
+    titles = {e["title"] for e in DB().get_calendar_events(limit=10)}
+    assert titles == {r[1] for r in _expected_rows(cal["ics"])}
+
+    # Both events are indexed: approving the second event does not replace the first's
+    # chunks (one document per event, not per .ics file).
+    counts = _durable_counts(cal["durable"])
+    assert counts["documents"] == 2 and counts["chunks"] >= 2
+    assert _vector_rows(cal["vectors"]) == counts["chunks"]
+    assert list_pending(stg) == []
+
+    audit = [a for a in stg.get_audit_logs() if a["action"] == "approve"]
+    assert len(audit) == 2 and all("calendar_event_id" in a["details"] for a in audit)
+
+
+def test_calendar_approve_twice_does_not_duplicate(cal):
+    from upii.ambient.calendar_connector import CalendarConnector
+    from upii.ambient.inbox import ALREADY_APPROVED, approve_event, list_pending
+    from upii.ambient.storage import StagingDB
+
+    connector = CalendarConnector()
+    connector.process_file(str(cal["ics"]))
+    stg = StagingDB()
+    first = list_pending(stg)
+    for target in first:
+        approve_event(stg, target)
+    before = (_durable_counts(cal["durable"]), _vector_rows(cal["vectors"]))
+
+    # Approving the same inbox item again is a no-op.
+    for target in first:
+        again = stg.get_all_events()
+        target = next(e for e in again if e["event_id"] == target["event_id"])
+        assert approve_event(stg, target).outcome == ALREADY_APPROVED
+
+    # Staging the same file again and approving the new items adds nothing either.
+    connector.process_file(str(cal["ics"]))
+    for target in list_pending(stg):
+        approve_event(stg, target)
+
+    assert (_durable_counts(cal["durable"]), _vector_rows(cal["vectors"])) == before
+    assert _calendar_rows(cal["durable"]) == _expected_rows(cal["ics"])
+
+
+def test_calendar_reject_writes_nothing(cal):
+    from upii.ambient.calendar_connector import CalendarConnector
+    from upii.ambient.inbox import REJECTED, list_pending, reject_event
+    from upii.ambient.storage import StagingDB
+
+    CalendarConnector().process_file(str(cal["ics"]))
+    stg = StagingDB()
+    for target in list_pending(stg):
+        assert reject_event(stg, target).outcome == REJECTED
+
+    assert _durable_counts(cal["durable"]) == {"calendar_events": 0, "documents": 0, "chunks": 0}
+    assert _vector_rows(cal["vectors"]) == 0
+    # The staged rows stay, marked rejected, for the audit trail.
+    assert sorted(e["status"] for e in stg.get_all_events()) == ["rejected", "rejected"]
+
+
+def test_calendar_direct_write_flag_skips_inbox(cal):
+    from upii.ambient.calendar_connector import CalendarConnector
+
+    assert CalendarConnector(direct_write=True).process_file(str(cal["ics"])) == 2
+    assert _calendar_rows(cal["durable"]) == _expected_rows(cal["ics"])
+    assert not cal["staging"].exists()
+    assert _vector_rows(cal["vectors"]) == 0
+
+
+def test_calendar_approve_through_http_api(cal, monkeypatch):
+    """The inbox endpoints return a valid response for a calendar capture.
+
+    Checks the exact fields and types of the API's inbox response models (T-056), and
+    validates against those models when the server defines them."""
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+    from upii.analysis.diagnostics import Doctor
+    from upii.ambient.calendar_connector import CalendarConnector
+    from upii.api import server
+
+    for var in ("UPII_API_KEY", "UPII_ALLOWED_ORIGINS", "UPII_ALLOWED_HOSTS"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setattr(Doctor, "check_model", lambda self: "OK (stubbed)")
+
+    CalendarConnector().process_file(str(cal["ics"]))
+    client = TestClient(server.create_app(), base_url="http://127.0.0.1")
+
+    def check(model_name, body, fields):
+        assert set(body) == set(fields), body
+        for key, types in fields.items():
+            assert isinstance(body[key], types), (key, body[key])
+        model = getattr(server, model_name, None)
+        if model is not None:
+            model.model_validate(body)
+
+    resp = client.get("/inbox")
+    assert resp.status_code == 200, resp.text
+    items = resp.json()["items"]
+    assert len(items) == 2
+    for item in items:
+        check("InboxItem", item, {"id": str, "path": str, "type": str, "hash": str,
+                                  "time": str, "status": str})
+
+    approved, rejected = items
+    resp = client.post(f"/inbox/{approved['id']}/approve")
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    check("ApproveResponse", body, {"id": str, "outcome": str, "in_memory": bool, "path": str,
+                                    "document_hash": str, "chunks": int})
+    assert body["outcome"] == "approved" and body["in_memory"] and body["chunks"] >= 1
+    assert body["document_hash"] == approved["hash"] and body["path"] == str(cal["ics"])
+
+    again = client.post(f"/inbox/{approved['id']}/approve")
+    assert again.status_code == 200 and again.json()["outcome"] == "already_approved"
+
+    resp = client.post(f"/inbox/{rejected['id']}/reject")
+    assert resp.status_code == 200, resp.text
+    check("RejectResponse", resp.json(), {"id": str, "outcome": str, "path": str})
+
+    assert _durable_counts(cal["durable"])["calendar_events"] == 1
