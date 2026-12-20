@@ -175,9 +175,13 @@ def test_approve_after_reject_promotes_nothing(stores):
 def _inbox_rows(cli, monkeypatch, list_all):
     """Run `upii inbox` and return {file name: row cells}."""
     out = io.StringIO()
-    monkeypatch.setattr(cli, "console", Console(file=out, width=250))
+    # legacy_windows=False: on Windows CI Rich would otherwise draw the table with ASCII
+    # box characters, which this parser does not read.
+    monkeypatch.setattr(cli, "console", Console(file=out, width=250, legacy_windows=False,
+                                                safe_box=False))
     cli.inbox(approve=None, reject=None, list_all=list_all)
     header, rows = None, {}
+    assert "┃" in out.getvalue(), out.getvalue()
     for line in out.getvalue().splitlines():
         line = line.strip()
         if line.startswith("┃"):
