@@ -917,6 +917,26 @@ def watch(path: str = typer.Argument(..., help="Path to watch")):
 from typing import Optional
 from rich.table import Table
 
+_MISSING = "-"  # table cell with no value
+
+
+def _inbox_source(event: dict, sdoc: Optional[dict]) -> str:
+    """Provenance label for an inbox row: the staged metadata's source_type
+    ("calendar"), "fs" for a file capture, or "-" for a deletion or an event with no
+    staged doc. Metadata that is not a JSON object counts as a file capture."""
+    if event.get("event_type") == "deleted" or not sdoc:
+        return _MISSING
+    import json
+    try:
+        meta = json.loads(sdoc.get("metadata") or "{}")
+    except (TypeError, ValueError):
+        meta = {}
+    if not isinstance(meta, dict):
+        meta = {}
+    source = meta.get("source_type")
+    return source if isinstance(source, str) and source else "fs"
+
+
 def _preview(text: Optional[str], width: int = 120) -> str:
     """First `width` chars of text, truncated cleanly on a word boundary."""
     if not text:
@@ -985,7 +1005,7 @@ def inbox(
         elif res.outcome == inbox_ops.WAS_APPROVED:
             console.print(f"[yellow]Event {target['event_id'][:8]} was already approved into LTM; refusing to reject.[/yellow]")
         else:
-            console.print(f"[yellow]Rejected[/yellow] {os.path.basename(target['file_path'])} (kept for audit, not in LTM).")
+            console.print(f"[yellow]Rejected[/yellow] {os.path.basename(target['file_path'])} (staged content purged; kept for audit, not in LTM).")
         return
 
     # --- LIST --------------------------------------------------------------
@@ -998,6 +1018,7 @@ def inbox(
     table = Table(title=title)
     table.add_column("ID", style="cyan", no_wrap=True)
     table.add_column("Type", style="magenta")
+    table.add_column("Source", style="dim")
     if list_all:
         table.add_column("Status", style="bold")
     table.add_column("File", style="green")
@@ -1010,7 +1031,7 @@ def inbox(
             preview = "[deleted]"
         else:
             preview = _preview(sdoc.get('parsed_content') if sdoc else None)
-        row = [e['event_id'][:8], e['event_type']]
+        row = [e['event_id'][:8], e['event_type'], _inbox_source(e, sdoc)]
         if list_all:
             row.append(e['status'])
         row += [os.path.basename(e['file_path']), preview, str(e['detected_at'])]
