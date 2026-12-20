@@ -113,6 +113,15 @@ Versions remain `0.x` until signed installers ship as `v1.0.0`.
 
 ### Changed
 
+- **Behaviour change.** Rejecting an inbox item purges what it staged (T-018). `upii inbox
+  --reject` and `POST /inbox/{id}/reject` clear the staged text and its metadata (calendar title,
+  times and attendees, file frontmatter) in `staging.db`, and zero the freed bytes. The event,
+  the staging row (path, content hash, status) and the audit log are kept; of the metadata only
+  `source_type` is kept, for provenance. Rejecting an already rejected item purges it again,
+  which clears items rejected before this change. `upii inbox` has a Source column: `fs` for a
+  file capture, `calendar` for a calendar capture, `-` for a deletion or an event with no staged
+  content.
+
 - **Behaviour change.** Calendar connector events are staged for approval by default (T-098).
   `CalendarConnector()` writes parsed events to `staging.db` and the approval inbox, not to
   `upii.db`. This replaces the direct write to `upii.db` described in the 0.8.1 notes. Approving

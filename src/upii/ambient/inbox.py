@@ -134,17 +134,54 @@ def approve_event(stg: StagingDB, target: Dict) -> InboxResult:
                        content_hash=sdoc["content_hash"])
 
 
+def _purge_staged_content(stg: StagingDB, event_id: str) -> None:
+    """Clear what a rejected capture staged: its parsed content and its metadata.
+
+    The rows themselves stay for the audit trail (event id, file path, content hash,
+    status). Of the metadata only ``source_type`` is kept, so the inbox can still show
+    where the item came from; everything else (calendar title, times and attendees,
+    file frontmatter) is removed with the content.
+    """
+    import sqlite3
+
+    conn = sqlite3.connect(stg.db_path)
+    try:
+        # Zero the freed bytes too, so the old content is not left in free pages.
+        conn.execute("PRAGMA secure_delete = ON")
+        rows = conn.execute(
+            "SELECT staging_id, metadata FROM staging_docs WHERE source_event_id = ?",
+            (event_id,)).fetchall()
+        for staging_id, raw in rows:
+            try:
+                meta = json.loads(raw) if raw else {}
+            except ValueError:
+                meta = {}
+            kept = {}
+            if isinstance(meta, dict) and isinstance(meta.get("source_type"), str):
+                kept["source_type"] = meta["source_type"]
+            conn.execute(
+                "UPDATE staging_docs SET parsed_content = NULL, metadata = ?, status = 'rejected' "
+                "WHERE staging_id = ?", (json.dumps(kept), staging_id))
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def reject_event(stg: StagingDB, target: Dict) -> InboxResult:
-    """Mark ``target`` rejected. Rows are kept: the audit trail must survive."""
+    """Mark ``target`` rejected and purge what it staged.
+
+    The event row, the staging row (path, content hash, status) and the audit log are
+    kept; the staged content and its metadata are cleared (see _purge_staged_content).
+    Rejecting an already rejected item purges it again, which also clears items
+    rejected before purging existed."""
     if target["status"] == "rejected":
+        _purge_staged_content(stg, target["event_id"])
         return InboxResult(ALREADY_REJECTED, target)
     if target["status"] == "approved":
         return InboxResult(WAS_APPROVED, target)
 
+    _purge_staged_content(stg, target["event_id"])
     stg.update_event_status(target["event_id"], "rejected")
-    sdoc = stg.get_staging_doc_by_event(target["event_id"])
-    if sdoc and sdoc.get("staging_id"):
-        stg.update_staging_status(sdoc["staging_id"], "rejected")
     stg.log_audit("inbox", "reject", {
         "event_id": target["event_id"],
         "file_path": target["file_path"],
