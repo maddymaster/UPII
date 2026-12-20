@@ -1,13 +1,25 @@
-"""T-017: Test that no ambient event skips the approval inbox.
+"""T-017: no ambient event reaches durable memory without passing the approval inbox.
 
-Acceptance: every ambient source (watcher, calendar, email) must route through
-the staging + approval pipeline before reaching durable memory (upii.db /
-vector store).
+Durable memory is upii.db (documents, chunks, calendar_events) and the vector store.
+What these tests cover:
 
-The calendar leak these tests found under T-017 (CalendarConnector wrote straight to
-upii.db) is fixed under T-098: the connector stages by default, approval writes the
-event to calendar_events and indexes it, rejection writes nothing, and only
-CalendarConnector(direct_write=True) skips the inbox.
+- File watcher (the ambient source for .md, .txt and .pdf files): a capture lands in
+  staging.db only. The documents and chunks tables and the vector store stay empty,
+  checked by row counts and by the staged content hash, until the item is approved.
+  Approval promotes it, rejection keeps it out, and a deleted file is recorded as a
+  delete event with nothing to promote.
+- Calendar connector: events are staged by default. Approval writes the same
+  calendar_events row a direct write would and indexes the event; rejection writes
+  nothing. Only CalendarConnector(direct_write=True) skips the inbox. (Under T-017 these
+  tests found the connector writing straight to upii.db; T-098 fixed it.)
+- Email connector: a parser only. It has no write path of its own and opens no store
+  while parsing (test_email_connector_only_parses). There is no ambient mail source: the
+  watcher does not capture .mbox or .eml files. Mail reaches upii.db only through an
+  explicit `upii ingest <file>.mbox`. That is by design, not a leak: the user ran the
+  command, which is consent.
+
+No test or helper here catches a broad exception without re-raising it or asserting on
+it: a check that cannot run fails the test instead of passing it.
 """
 import os
 import tempfile
@@ -46,17 +58,36 @@ def _mono():
 def _clean_state():
     """Nuke any ambient state from prior tests."""
     # Stop watcher threads if running
-    try:
-        from upii.ambient.watcher import fs_source
-        if fs_source.is_running:
-            fs_source.stop()
-    except Exception:
-        pass
+    from upii.ambient.watcher import fs_source
+    if fs_source.is_running:
+        fs_source.stop()
 
     # Reset feature flags
     from upii.core.features import features
     features.flags["ambient_memory"] = False
     features.flags["watch_paths"] = []
+
+
+def _table_count(db_file, table, where="", params=()):
+    """COUNT(*) of *table* in the SQLite file *db_file*, optionally filtered by *where*.
+
+    0 when the file or the table does not exist yet. Any other error propagates; the
+    file is never created by this check."""
+    import sqlite3
+    if not os.path.exists(db_file):
+        return 0
+    conn = sqlite3.connect(str(db_file))
+    try:
+        exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone()
+        if exists is None:
+            return 0
+        return conn.execute(f"SELECT COUNT(*) FROM [{table}] {where}", params).fetchone()[0]
+    finally:
+        conn.close()
+
+
+_EMPTY = {"calendar_events": 0, "documents": 0, "chunks": 0}
 
 
 def _setup_tmp(tmp_path):
@@ -132,8 +163,12 @@ def test_watcher_only_stages(env):
     """Watcher capture goes to staging.db, not upii.db or vectors."""
     from upii.ambient.watcher import PollingWatcher
     from upii.ambient.storage import StagingDB
+    from upii.storage.vector import LocalVectorStore
 
-    # Start watcher
+    vectors = LocalVectorStore()
+    assert vectors.count() == 0
+    assert _durable_counts(env["durable"]) == _EMPTY
+
     watcher = PollingWatcher(interval=0.5)
     watcher.start()
     try:
@@ -142,51 +177,31 @@ def test_watcher_only_stages(env):
 
         # Wait for staging to pick up the file
         stg = StagingDB()
-        events = wait_for(lambda: stg.get_pending_events())
-
-        assert len(events) >= 1, (
-            "Expected at least one pending event in staging.db after watcher capture"
+        events = wait_for(lambda: [e for e in stg.get_pending_events()
+                                   if e["file_path"].endswith("ambient_note.md")])
+        assert len(events) == 1, (
+            f"Expected one pending event for {test_file} after watcher capture, got {events}"
         )
         created_event = events[0]
         assert created_event["event_type"] == "created"
         assert str(env["watch"]) in created_event["file_path"]
-
-        # Verify the content did NOT reach durable memory (documents table)
-        row_count = 0
-        try:
-            import sqlite3
-            conn = sqlite3.connect(str(env["durable"]))
-            cursor = conn.cursor()
-            cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='documents'")
-            if cursor.fetchone() is not None:
-                cursor.execute(
-                    "SELECT COUNT(*) FROM documents WHERE content_hash = ?",
-                    (test_file.read_text(encoding="utf-8"),),
-                )
-                row_count = cursor.fetchone()[0]
-            conn.close()
-        except Exception:
-            pass  # durable DB may not exist yet
-
-        assert row_count == 0, (
-                f"Pending event for {test_file} reached durable DB before approval — "
-                "ambient capture bypasses the inbox!"
-            )
-
-        # Verify no vector rows were added for this content
-        from upii.storage.vector import LocalVectorStore
-        vs = LocalVectorStore()
-        table = vs.open_table("default") if hasattr(vs, "open_table") else None
-        if table is not None:
-            # LanceDB tables have list_versions(); count records
-            try:
-                count = len(table)
-                assert count == 0, f"Expected 0 vector rows before approval, found {count}"
-            except Exception:
-                pass  # non-LanceDB backends may not expose this
-
+        staged = stg.get_staging_doc_by_event(created_event["event_id"])
+        assert staged is not None and staged["content_hash"]
     finally:
+        # Stop first so any write the watcher made around this capture has finished.
         watcher.stop()
+
+    # Nothing in durable memory: no document with the staged content hash (hash against
+    # hash, which is what documents.content_hash stores), no document or chunk rows at
+    # all, and no vector rows.
+    assert _table_count(env["durable"], "documents", "WHERE content_hash = ?",
+                        (staged["content_hash"],)) == 0, (
+        f"{test_file} reached upii.db before approval: ambient capture bypasses the inbox!"
+    )
+    assert _durable_counts(env["durable"]) == _EMPTY
+    assert vectors.count() == 0, (
+        f"Expected 0 vector rows before approval, found {vectors.count()}"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -225,20 +240,8 @@ def test_approve_promotes_to_durable(env):
         )
 
         # Positive control: content now exists in durable DB
-        import sqlite3
-        doc_count = 0
-        try:
-            conn = sqlite3.connect(str(env["durable"]))
-            cursor = conn.cursor()
-            cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='documents'")
-            if cursor.fetchone() is not None:
-                cursor.execute(
-                    f"SELECT COUNT(*) FROM documents WHERE source_path LIKE '%approved_note%'"
-                )
-                doc_count = cursor.fetchone()[0]
-            conn.close()
-        except Exception:
-            pass
+        doc_count = _table_count(env["durable"], "documents",
+                                 "WHERE source_path LIKE ?", ("%approved_note%",))
 
         assert doc_count >= 1, (
             "Approved content did not reach durable DB — approval path is broken!"
@@ -282,20 +285,8 @@ def test_reject_keeps_out_of_durable(env):
         )
 
         # Negative control: content must NOT exist in durable DB
-        import sqlite3
-        doc_count = 0
-        try:
-            conn = sqlite3.connect(str(env["durable"]))
-            cursor = conn.cursor()
-            cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='documents'")
-            if cursor.fetchone() is not None:
-                cursor.execute(
-                    f"SELECT COUNT(*) FROM documents WHERE source_path LIKE '%rejected_note%'"
-                )
-                doc_count = cursor.fetchone()[0]
-            conn.close()
-        except Exception:
-            pass
+        doc_count = _table_count(env["durable"], "documents",
+                                 "WHERE source_path LIKE ?", ("%rejected_note%",))
 
         assert doc_count == 0, (
             f"Rejected content reached durable DB — rejection did not work! "
@@ -356,31 +347,9 @@ END:VCALENDAR
 
 
 def _has_calendar_event_in_durable(db_path: str, summary: str) -> bool:
-    """Check if a calendar event with the given summary exists in upii.db."""
-    import sqlite3
-    try:
-        conn = sqlite3.connect(db_path)
-        cursor = conn.cursor()
-        # The exact table/column name depends on add_calendar_event schema.
-        # Check both 'calendar_events' and any table with 'calendar' in the name.
-        cursor.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE '%calendar%'"
-        )
-        tables = [row[0] for row in cursor.fetchall()]
-        if not tables:
-            conn.close()
-            return False  # no calendar table exists yet; nothing to check
-
-        found = False
-        for table in tables:
-            cursor.execute(f"SELECT COUNT(*) FROM {table} WHERE title LIKE '%{summary}%'")
-            cnt = cursor.fetchone()[0]
-            if cnt > 0:
-                found = True
-        conn.close()
-        return found
-    except Exception:
-        return False
+    """True if a calendar event titled *summary* is in upii.db. False only when the
+    calendar_events table does not exist yet; any other error propagates."""
+    return _table_count(db_path, "calendar_events", "WHERE title = ?", (summary,)) > 0
 
 
 # ---------------------------------------------------------------------------
@@ -407,36 +376,21 @@ def test_delete_event_does_not_ingest(env):
         # Now delete the file before it can be approved
         test_file.unlink()
 
-        # Wait for watcher to detect the deletion (polling or watchdog event)
-        import time
-        time.sleep(2.0)  # give watcher time to process
-
-        # Check that a deletion event exists in staging
-        all_events = stg.get_all_events()
-        delete_events = [e for e in all_events if e["event_type"] == "deleted"]
-        # A delete event may or may not appear depending on timing; this test's goal
-        # is to ensure that even if a delete was staged, nothing reaches durable memory.
+        # The watcher records the deletion as a delete event, with no content staged.
+        deletes = wait_for(lambda: [e for e in stg.get_all_events()
+                                    if e["event_type"] == "deleted"
+                                    and e["file_path"].endswith("will_delete.md")])
+        assert deletes, "Expected a delete event in staging.db for will_delete.md"
+        assert all(stg.get_staging_doc_by_event(e["event_id"]) is None for e in deletes)
 
         # Verify no content from this file reached durable memory
-        import sqlite3
-        doc_count = 0
-        try:
-            conn = sqlite3.connect(str(env["durable"]))
-            cursor = conn.cursor()
-            cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='documents'")
-            if cursor.fetchone() is not None:
-                cursor.execute(
-                    "SELECT COUNT(*) FROM documents WHERE source_path LIKE '%will_delete%'"
-                )
-                doc_count = cursor.fetchone()[0]
-            conn.close()
-        except Exception:
-            pass  # durable DB may not exist yet
-
+        doc_count = _table_count(env["durable"], "documents",
+                                 "WHERE source_path LIKE ?", ("%will_delete%",))
         assert doc_count == 0, (
             f"File content reached durable DB after deletion — "
             f"found {doc_count} document(s) for will_delete.md"
         )
+        assert _durable_counts(env["durable"]) == _EMPTY
     finally:
         watcher.stop()
 
@@ -477,21 +431,8 @@ def test_durable_db_isolation(env):
         assert pending_path is not None, "Could not find pending event for isolation_test.md"
 
         # Now verify NO document with this path exists in durable memory
-        import sqlite3
-        count = 0
-        try:
-            conn = sqlite3.connect(str(env["durable"]))
-            cursor = conn.cursor()
-            cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='documents'")
-            if cursor.fetchone() is not None:
-                cursor.execute(
-                    "SELECT COUNT(*) FROM documents WHERE source_path = ?",
-                    (pending_path,),
-                )
-                count = cursor.fetchone()[0]
-            conn.close()
-        except Exception:
-            pass  # durable DB may not exist yet
+        count = _table_count(env["durable"], "documents", "WHERE source_path = ?",
+                             (pending_path,))
 
         assert count == 0, (
             f"Pending event for {pending_path} has a matching document in upii.db! "
@@ -499,6 +440,74 @@ def test_durable_db_isolation(env):
         )
     finally:
         watcher.stop()
+
+
+# ---------------------------------------------------------------------------
+# Test 7: the email connector only parses
+# ---------------------------------------------------------------------------
+
+
+def test_email_connector_only_parses(tmp_path, monkeypatch):
+    """EmailConnector has no write path of its own: it imports no storage or ingestion
+    code, and parsing a mailbox and a .eml file opens no store and creates no file.
+
+    Mail reaches upii.db only through an explicit `upii ingest <file>.mbox` (the loader
+    calls this parser, then the normal ingest pipeline writes). That is by design: the
+    user ran the command, which is consent."""
+    import ast
+    import sqlite3
+    import lancedb
+    from upii.ambient import email_connector
+    from upii.ambient.email_connector import EmailConnector
+    from upii.ambient.storage import StagingDB
+    from upii.core.config import config
+    from upii.ingestion import pipeline
+    from upii.storage.db import DB
+    from upii.storage.vector import LocalVectorStore
+
+    # 1. Static: the module imports nothing from upii but the logger.
+    tree = ast.parse(Path(email_connector.__file__).read_text(encoding="utf-8"))
+    imported = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            imported.add(node.module or "")
+    assert {m for m in imported if m.split(".")[0] == "upii"} == {"upii.core.logger"}
+
+    # 2. Behaviour: every store points into tmp_path, and any attempt to open one while
+    # parsing is recorded and refused. The connector logs and skips a message whose
+    # parsing raises, so the assertions use the record, not only the exception.
+    data = tmp_path / "data"
+    data.mkdir()
+    monkeypatch.setattr(config, "db_path", str(data / "upii.db"))
+    monkeypatch.setattr(config, "staging_db_path", str(data / "staging.db"))
+    monkeypatch.setattr(config, "vector_store_path", str(data / "vectors"))
+    opened = []
+
+    def refuse(name):
+        def _refuse(*args, **kwargs):
+            opened.append(name)
+            raise AssertionError(f"the email connector opened {name}")
+        return _refuse
+
+    monkeypatch.setattr(sqlite3, "connect", refuse("sqlite3.connect"))
+    monkeypatch.setattr(lancedb, "connect", refuse("lancedb.connect"))
+    monkeypatch.setattr(DB, "__init__", refuse("DB"))
+    monkeypatch.setattr(StagingDB, "__init__", refuse("StagingDB"))
+    monkeypatch.setattr(LocalVectorStore, "__init__", refuse("LocalVectorStore"))
+    monkeypatch.setattr(pipeline, "ingest_document", refuse("ingest_document"))
+    monkeypatch.setattr(pipeline, "ingest_documents", refuse("ingest_documents"))
+
+    mbox = list(EmailConnector.parse_mbox(os.path.join(_ICS_FIXTURES, "message.mbox")))
+    eml = list(EmailConnector.parse_eml(os.path.join(_ICS_FIXTURES, "pii_sample.eml")))
+    monkeypatch.undo()
+
+    assert opened == []
+    assert len(mbox) == 1 and len(eml) == 1
+    for mail in mbox + eml:
+        assert mail["source_type"] == "email" and mail["content"].strip()
+    assert sorted(p.name for p in data.iterdir()) == []
 
 
 # ---------------------------------------------------------------------------
@@ -804,6 +813,7 @@ def _direct_and_approved(cal, monkeypatch, ics):
     from upii.ambient.calendar_connector import CalendarConnector
     from upii.ambient.inbox import approve_event, list_pending
     from upii.ambient.storage import StagingDB
+    import sqlite3
 
     root = cal["data"]
     d = _use_stores(monkeypatch, root, "direct")
@@ -817,7 +827,7 @@ def _direct_and_approved(cal, monkeypatch, ics):
     for target in list_pending(stg):
         try:
             approve_event(stg, target)
-        except Exception as exc:  # noqa: BLE001 - recorded for the assertions
+        except sqlite3.IntegrityError as exc:  # recorded; every caller asserts on errors
             errors.append(exc)
     return direct, _rows_or_none(a / "upii.db"), errors
 
