@@ -591,7 +591,7 @@ def _expected_rows(ics):
     from upii.ambient.calendar_connector import CalendarConnector
     rows = []
     for e in CalendarConnector().parse_to_items(str(ics)):
-        rows.append((e["event_id"], e["title"], e["start_time"], e["end_time"] or e["start_time"],
+        rows.append((e["event_id"], e["title"], e["start_time"], e["end_time"],
                      e["participants"], os.path.basename(str(ics))))
     return sorted(rows, key=lambda r: r[2])
 
@@ -744,3 +744,158 @@ def test_calendar_approve_through_http_api(cal, monkeypatch):
     check("RejectResponse", resp.json(), {"id": str, "outcome": str, "path": str})
 
     assert _durable_counts(cal["durable"])["calendar_events"] == 1
+
+
+# -- Parity: an approved event gives exactly the row a direct write gives ------------
+
+_DOE_ICS = """BEGIN:VCALENDAR\r
+VERSION:2.0\r
+BEGIN:VEVENT\r
+UID:parity-doe@example.com\r
+DTSTART:20261216T120000Z\r
+DTEND:20261216T130000Z\r
+SUMMARY:Budget review\r
+ATTENDEE;CN="Doe, John":\r
+ATTENDEE;CN=Ann Lee:mailto:ann@example.com\r
+END:VEVENT\r
+END:VCALENDAR\r
+"""
+
+_NO_DTEND_ICS = """BEGIN:VCALENDAR\r
+VERSION:2.0\r
+BEGIN:VEVENT\r
+UID:parity-noend@example.com\r
+DTSTART:20261217T090000Z\r
+SUMMARY:Open-ended hold\r
+END:VEVENT\r
+END:VCALENDAR\r
+"""
+
+
+def _use_stores(monkeypatch, root, name):
+    from upii.core.config import config
+    d = root / name
+    d.mkdir()
+    monkeypatch.setattr(config, "db_path", str(d / "upii.db"))
+    monkeypatch.setattr(config, "staging_db_path", str(d / "staging.db"))
+    monkeypatch.setattr(config, "vector_store_path", str(d / "vectors"))
+    return d
+
+
+def _rows_or_none(db_file):
+    """calendar_events rows (all columns but created_at); [] when nothing was stored."""
+    import sqlite3
+    if not os.path.exists(db_file):
+        return []
+    conn = sqlite3.connect(str(db_file))
+    try:
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='calendar_events'").fetchone():
+            return []
+        return conn.execute(
+            "SELECT event_id, title, start_time, end_time, participants, source_file "
+            "FROM calendar_events ORDER BY event_id").fetchall()
+    finally:
+        conn.close()
+
+
+def _direct_and_approved(cal, monkeypatch, ics):
+    """Write *ics* with direct_write=True into one set of stores, and stage + approve it
+    into another. Returns (direct rows, approved rows, approval errors)."""
+    from upii.ambient.calendar_connector import CalendarConnector
+    from upii.ambient.inbox import approve_event, list_pending
+    from upii.ambient.storage import StagingDB
+
+    root = cal["data"]
+    d = _use_stores(monkeypatch, root, "direct")
+    CalendarConnector(direct_write=True).process_file(str(ics))
+    direct = _rows_or_none(d / "upii.db")
+
+    a = _use_stores(monkeypatch, root, "approved")
+    CalendarConnector().process_file(str(ics))
+    stg = StagingDB()
+    errors = []
+    for target in list_pending(stg):
+        try:
+            approve_event(stg, target)
+        except Exception as exc:  # noqa: BLE001 - recorded for the assertions
+            errors.append(exc)
+    return direct, _rows_or_none(a / "upii.db"), errors
+
+
+def test_parity_multi_event_file(cal, monkeypatch):
+    direct, approved, errors = _direct_and_approved(cal, monkeypatch, cal["ics"])
+    assert errors == []
+    assert len(direct) == 2
+    assert approved == direct
+
+
+def test_parity_attendee_name_with_comma(cal, monkeypatch):
+    ics = cal["ics"].parent / "doe.ics"
+    ics.write_text(_DOE_ICS, newline="")
+    direct, approved, errors = _direct_and_approved(cal, monkeypatch, ics)
+    assert errors == []
+    assert len(direct) == 1
+    assert approved == direct
+
+
+def test_parity_participant_containing_comma_is_kept_whole(cal):
+    """Unit check: a participant string containing ", " survives staging as one entry."""
+    import json
+    from upii.ambient.calendar_connector import CalendarConnector, promote_staged_event
+    from upii.storage.db import DB
+
+    event = {
+        "event_id": CalendarConnector._make_event_id("Budget review", "2026-12-16T12:00:00"),
+        "title": "Budget review",
+        "start_time": "2026-12-16T12:00:00",
+        "end_time": "2026-12-16T13:00:00",
+        "participants": ["Doe, John", "mailto:ann@example.com"],
+        "source_file": "doe.ics",
+    }
+    file_path = str(cal["ics"].parent / "doe.ics")
+    connector = CalendarConnector()
+    connector._route_to_staging(dict(event), file_path)
+    sdoc = connector._staging_db().get_staging_doc_by_event(
+        connector._staging_db().get_pending_events()[0]["event_id"])
+    meta = json.loads(sdoc["metadata"])
+    assert set(meta) == {"summary", "start_time", "end_time", "attendees", "ical_uid",
+                         "source_type"}
+    assert meta["attendees"] == ["Doe, John", "mailto:ann@example.com"]
+    assert "ATTENDEES: Doe, John, mailto:ann@example.com" in sdoc["parsed_content"]
+
+    db = DB()
+    db.init_db()
+    db.add_calendar_event(dict(event))
+    direct = _rows_or_none(cal["durable"])
+    db.get_connection().execute("DELETE FROM calendar_events").connection.commit()
+    promote_staged_event(meta, file_path, db)
+    approved = _rows_or_none(cal["durable"])
+    assert approved == direct
+    assert json.loads(approved[0][4]) == ["Doe, John", "mailto:ann@example.com"]
+
+    # Items staged before this change hold a comma-joined string; still accepted.
+    legacy = dict(meta, attendees="mailto:a@example.com, mailto:b@example.com")
+    promote_staged_event(legacy, file_path, db)
+    assert json.loads(_rows_or_none(cal["durable"])[0][4]) == [
+        "mailto:a@example.com", "mailto:b@example.com"]
+
+
+def test_parity_event_without_dtend_stores_no_row(cal, monkeypatch):
+    """No DTEND: a direct write stores no row (end_time is NOT NULL); approval does not
+    invent an end time either, so it stores no row, indexes nothing, and the item stays
+    pending."""
+    import sqlite3
+    from upii.ambient.inbox import list_pending
+    from upii.ambient.storage import StagingDB
+
+    ics = cal["ics"].parent / "noend.ics"
+    ics.write_text(_NO_DTEND_ICS, newline="")
+    direct, approved, errors = _direct_and_approved(cal, monkeypatch, ics)
+    assert direct == [] and approved == []
+    assert len(errors) == 1 and isinstance(errors[0], sqlite3.IntegrityError)
+    assert "end_time" in str(errors[0])
+
+    pending = list_pending(StagingDB())
+    assert len(pending) == 1
+    assert _durable_counts(cal["data"] / "approved" / "upii.db")["documents"] == 0
+    assert _vector_rows(cal["data"] / "approved" / "vectors") == 0

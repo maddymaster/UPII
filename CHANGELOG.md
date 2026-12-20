@@ -115,9 +115,12 @@ Versions remain `0.x` until signed installers ship as `v1.0.0`.
 
 - **Behaviour change.** Calendar connector events are staged for approval by default (T-098).
   `CalendarConnector()` writes parsed events to `staging.db` and the approval inbox, not to
-  `upii.db`. Approving one (`upii inbox`, `POST /inbox/{id}/approve`) writes it to
-  `calendar_events`, where time-based ranking reads it, and indexes it as searchable text, one
-  document per event. Approving twice, or staging the same file again, adds no duplicate.
+  `upii.db`. This replaces the direct write to `upii.db` described in the 0.8.1 notes. Approving
+  one (`upii inbox`, `POST /inbox/{id}/approve`) writes it to `calendar_events`, where time-based
+  ranking reads it, and indexes it as searchable text, one document per event. The approved row is
+  exactly the row a direct write of the same event gives: attendees are staged as a list, and an
+  event with no end time is not given one (it stores no row, as with a direct write).
+  Approving twice, or staging the same file again, adds no duplicate.
   Rejecting one writes nothing to `upii.db` or the vector store. To write events directly to
   `upii.db` without the inbox, pass `CalendarConnector(direct_write=True)`. `staging_mode` is a
   deprecated alias: `staging_mode=True` behaves like the default, and `staging_mode=False` raises
