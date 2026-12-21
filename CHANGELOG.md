@@ -16,6 +16,15 @@ Versions remain `0.x` until signed installers ship as `v1.0.0`.
 
 ### Added
 
+- `bench/memory`: Mem0 extraction on OpenAI `gpt-4o-mini` (`--mem0-llm-url openai`), the model
+  the Mem0 paper used, with the Mem0 paper's temperature 0 and mem0ai's defaults where the paper is
+  silent. The full Mem0 configuration and the source of each setting are recorded in the run
+  summary (`mem0_config`). The spend guard now counts and caps Mem0's own extraction calls, shown on
+  their own in `spend.json`, so `--untracked-spend-usd` is no longer needed for them. Default caps
+  are per backend: US$24 for `mem0_oss`, US$15 for the others. Local Ollama stays the default.
+  LongMemEval refuses every OpenAI endpoint (only LoCoMo text goes to OpenAI). The run refuses to
+  start with `OPENROUTER_API_KEY` set, which would reroute mem0's calls. Offline tests only; no paid
+  calls (T-091).
 - `bench/memory`: context budgets instead of item cutoffs. Every backend except full history is
   answered at token budgets of the memory block (1,000, 2,000, 4,000 and 8,000 tokens, headline
   4,000), counted with one tokenizer (`o200k_base`, `tiktoken` pinned in

@@ -31,7 +31,8 @@ Models are reached through OpenAI-compatible endpoints. Local Ollama is the defa
 The answerer URL comes from --answerer-url or the UPII_BENCH_ANSWERER_URL environment
 variable; the judge URL from --judge-url. For OpenAI, pass --answerer-url openai /
 --judge-url openai and set OPENAI_API_KEY; that sends the public benchmark text to
-OpenAI and costs money (see METHOD.md).
+OpenAI and costs money (see METHOD.md). mem0_oss extraction goes to OpenAI gpt-4o-mini only
+with --mem0-llm-url openai (LoCoMo only); the spend guard counts those calls too.
 """
 
 from __future__ import annotations
@@ -45,6 +46,7 @@ import platform
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.request
 import uuid
@@ -67,7 +69,9 @@ DEFAULT_ANSWERER_URL = "http://127.0.0.1:11545/v1"
 ANSWERER_URL_ENV = "UPII_BENCH_ANSWERER_URL"  # overrides the default; --answerer-url overrides both
 DEFAULT_JUDGE = "qwen3.8:27b"
 DEFAULT_JUDGE_URL = "http://127.0.0.1:11434/v1"
-MEM0_LLM_URL = "http://127.0.0.1:11434/v1"  # mem0_oss fact extraction: this machine's Ollama
+MEM0_LLM_URL = "http://127.0.0.1:11434/v1"  # mem0_oss fact extraction: this machine's Ollama (default)
+MEM0_OPENAI_MODEL = "gpt-4o-mini"  # mem0_oss with --mem0-llm-url openai: the Mem0 paper's model
+MEM0_LOCAL_MODEL = "qwen3.8:27b"
 OPENAI_URL = "https://api.openai.com/v1"
 # Conservative estimate for the context guard (characters per token; real ratios vary by
 # tokenizer and prompt, and are higher than this for most text).
@@ -91,6 +95,13 @@ LOG = logging.getLogger("bench.memory")
 # not listed here is refused, so the spend guard never runs blind.
 PRICES_PER_M = {"gpt-4o-mini": (0.15, 0.60)}
 DEFAULT_MAX_SPEND_USD = 15.0
+# Per-backend default caps (Maddy, 16 Dec 2026): the Mem0 run counts its extraction calls
+# too, so it gets US$24; every other backend keeps DEFAULT_MAX_SPEND_USD.
+BACKEND_MAX_SPEND_USD = {"mem0_oss": 24.0}
+
+
+def default_cap(backend: str) -> float:
+    return BACKEND_MAX_SPEND_USD.get(backend, DEFAULT_MAX_SPEND_USD)
 
 
 class BudgetExceeded(BaseException):
@@ -105,17 +116,27 @@ def price_for(model: str):
     return None
 
 
+def _empty_extraction() -> dict:
+    return {"input_tokens": 0, "output_tokens": 0, "calls": 0, "usd": 0.0}
+
+
 class Spend:
     """Running cost estimate of paid API calls, kept in ``spend.json`` so ``--resume`` keeps
-    counting. Tokens come from each response's ``usage``; cost from PRICES_PER_M."""
+    counting. Tokens come from each response's ``usage``; cost from PRICES_PER_M.
+
+    Every paid call counts toward the totals and the cap. Mem0's extraction calls (made by
+    the mem0 library's own client, from worker threads) are also counted on their own under
+    ``extraction``. A lock keeps the counts right when calls finish on several threads."""
 
     def __init__(self, path: str, cap_usd: float, untracked_usd: float = 0.0):
         self.path, self.cap = path, cap_usd
+        self.lock = threading.RLock()
         self.data = {"input_tokens": 0, "output_tokens": 0, "calls": 0, "usd": 0.0,
-                     "untracked_usd": 0.0, "cap_usd": cap_usd}
+                     "untracked_usd": 0.0, "cap_usd": cap_usd, "extraction": _empty_extraction()}
         if os.path.exists(path):
             with open(path, encoding="utf-8") as f:
                 self.data.update(json.load(f))
+        self.data.setdefault("extraction", _empty_extraction())
         self.data["cap_usd"] = cap_usd
         if untracked_usd and not self.data.get("untracked_usd"):
             self.data["untracked_usd"] = untracked_usd
@@ -126,28 +147,68 @@ class Spend:
         return self.data["usd"] + self.data["untracked_usd"]
 
     def check(self) -> None:
-        if self.usd >= self.cap:
-            raise BudgetExceeded(f"estimated spend ${self.usd:.4f} reached the cap ${self.cap:.2f}")
+        with self.lock:
+            usd = self.usd
+        if usd >= self.cap:
+            raise BudgetExceeded(f"estimated spend ${usd:.4f} reached the cap ${self.cap:.2f}")
 
-    def add(self, model: str, input_tokens: int, output_tokens: int) -> None:
+    def add(self, model: str, input_tokens: int, output_tokens: int, kind: str = "harness") -> None:
         p_in, p_out = price_for(model)
-        self.data["input_tokens"] += input_tokens
-        self.data["output_tokens"] += output_tokens
-        self.data["calls"] += 1
-        self.data["usd"] += input_tokens * p_in / 1e6 + output_tokens * p_out / 1e6
-        self.save()
+        usd = input_tokens * p_in / 1e6 + output_tokens * p_out / 1e6
+        with self.lock:
+            buckets = [self.data] + ([self.data["extraction"]] if kind == "extraction" else [])
+            for d in buckets:
+                d["input_tokens"] += input_tokens
+                d["output_tokens"] += output_tokens
+                d["calls"] += 1
+                d["usd"] += usd
+            self.save()
 
     def save(self) -> None:
-        tmp = self.path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(self.data, f, indent=2, sort_keys=True)
-        os.replace(tmp, self.path)
+        with self.lock:
+            tmp = self.path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(self.data, f, indent=2, sort_keys=True)
+            os.replace(tmp, self.path)
 
     def line(self) -> str:
         return f"spend ${self.usd:.4f} of ${self.cap:.2f}"
 
 
 SPEND: "Spend | None" = None
+
+
+def call_tokens(resp, kw: dict) -> tuple[int, int]:
+    """(input, output) tokens of one chat call: from ``usage``, else a conservative guess."""
+    u = getattr(resp, "usage", None)
+    if u is None or getattr(u, "prompt_tokens", None) is None:
+        n_in = sum(len(str(m.get("content", ""))) for m in kw.get("messages", [])) // 3
+        n_out = kw.get("max_tokens") or kw.get("max_completion_tokens") or 4096
+        return n_in, n_out
+    return u.prompt_tokens, u.completion_tokens or 0
+
+
+def guard_extraction(create, model: str):
+    """Wrap mem0's synchronous ``chat.completions.create`` so the spend guard counts and caps
+    Mem0's extraction calls, like the harness's own calls (see ``make_llm``).
+
+    Checks the cap before each call (never starts one over the cap) and after it. The stop
+    is ``BudgetExceeded``, a BaseException: mem0 and the backend catch ``Exception`` only, so
+    it reaches the run and stops it."""
+    if price_for(model) is None:
+        raise SystemExit(f"no price for {model} in PRICES_PER_M; refusing to call a paid API unguarded")
+
+    def create_guarded(*a, **kw):
+        if SPEND is None:
+            raise BudgetExceeded("paid Mem0 extraction call without a spend guard")
+        SPEND.check()
+        resp = create(*a, **kw)
+        n_in, n_out = call_tokens(resp, kw)
+        SPEND.add(model, n_in, n_out, kind="extraction")
+        SPEND.check()
+        return resp
+
+    return create_guarded
 
 
 class AnswerTokens:
@@ -247,12 +308,7 @@ def make_llm(model: str, url: str, thinking: bool, record: "AnswerTokens | None"
         async def create_guarded(*a, **kw):
             SPEND.check()  # before: never start a call over the cap
             resp = await paid_create(*a, **kw)
-            u = getattr(resp, "usage", None)
-            if u is None:  # no usage reported: count the request text conservatively
-                n_in = sum(len(str(m.get("content", ""))) for m in kw.get("messages", [])) // 3
-                n_out = kw.get("max_tokens") or kw.get("max_completion_tokens") or 4096
-            else:
-                n_in, n_out = u.prompt_tokens, u.completion_tokens
+            n_in, n_out = call_tokens(resp, kw)  # no usage reported: counted conservatively
             SPEND.add(model, n_in, n_out)
             SPEND.check()  # after: stop as soon as the cap is reached
             return resp
@@ -826,7 +882,12 @@ def parse_args(argv=None):
                          f"(default {','.join(map(str, TOKEN_BUDGETS))}; not used by full_history and no_context)")
     ap.add_argument("--mem0-original-cutoff", type=int, default=None,
                     help="mem0_oss: also answer at this item cutoff of the harness (required for mem0_oss)")
-    ap.add_argument("--mem0-llm", default="qwen3.8:27b", help="extraction model for mem0_oss (this machine's Ollama)")
+    ap.add_argument("--mem0-llm", default=None,
+                    help=f"extraction model for mem0_oss (default {MEM0_LOCAL_MODEL} on Ollama, "
+                         f"{MEM0_OPENAI_MODEL} with --mem0-llm-url openai)")
+    ap.add_argument("--mem0-llm-url", choices=["ollama", "openai"], default="ollama",
+                    help="mem0_oss extraction: this machine's Ollama (default) or OpenAI (paid, "
+                         "counted by the spend guard; LoCoMo only)")
     ap.add_argument("--upii-row", choices=sorted(UPII_ROWS), default="no-threshold",
                     help="upii: no-threshold, shipped (threshold 0.20, headline budget only) or tuned")
     ap.add_argument("--upii-min-similarity", type=float, default=None, help="upii --upii-row tuned: the tuned threshold")
@@ -839,11 +900,19 @@ def parse_args(argv=None):
                     help=f"stop when the estimated paid-API spend reaches this (default {DEFAULT_MAX_SPEND_USD:g}; "
                          "required with --slice, where it caps the whole slice)")
     ap.add_argument("--untracked-spend-usd", type=float, default=0.0,
-                    help="spend from calls made before the guard existed, counted toward the cap")
+                    help="only for resuming a run whose spend.json predates a guarded call path: "
+                         "spend made outside the guard, counted toward the cap. Mem0 extraction "
+                         "calls are counted by the guard and need no entry here")
     args = ap.parse_args(argv)
     args.argv = argv
     args.answerer_url = resolve_url(args.answerer_url)
     args.judge_url = resolve_url(args.judge_url)
+    if args.mem0_llm is None:
+        args.mem0_llm = MEM0_OPENAI_MODEL if args.mem0_llm_url == "openai" else MEM0_LOCAL_MODEL
+    # Data rule (T-091): only LoCoMo text goes to OpenAI; LongMemEval stays on local models.
+    paid = [u for u in (args.answerer_url, args.judge_url) if not is_ollama(u)]
+    if args.benchmark == "longmemeval" and (paid or args.mem0_llm_url == "openai"):
+        ap.error("LongMemEval runs on local models only: no OpenAI answerer, judge or Mem0 extraction")
 
     if args.slice:
         if args.benchmark != "locomo":
@@ -856,7 +925,7 @@ def parse_args(argv=None):
             args.conversations = "0"
         return args
     if args.max_spend_usd is None:
-        args.max_spend_usd = DEFAULT_MAX_SPEND_USD
+        args.max_spend_usd = default_cap(args.backend)
     if args.conversations is None:
         args.conversations = "0,1,2,3,4,5,6,7,8,9"
 
@@ -866,6 +935,8 @@ def parse_args(argv=None):
                  "for the one cell comparable with the paper")
     if args.backend != "mem0_oss" and args.mem0_original_cutoff is not None:
         ap.error("--mem0-original-cutoff is for --backend mem0_oss only")
+    if args.backend != "mem0_oss" and args.mem0_llm_url != "ollama":
+        ap.error("--mem0-llm-url is for --backend mem0_oss only")
     if args.backend != "upii" and (args.upii_row != "no-threshold" or args.upii_min_similarity is not None):
         ap.error("--upii-row and --upii-min-similarity are for --backend upii only")
     args.configuration = args.backend
@@ -899,6 +970,8 @@ def run_settings(args) -> dict:
             "budgets": list(TOKEN_BUDGETS), "headline_budget": HEADLINE_BUDGET,
             "budgets_run": list(args.budget_list), "tokenizer": TOKENIZER,
             "mem0_original_cutoff": args.mem0_original_cutoff,
+            "mem0_llm": args.mem0_llm if args.backend == "mem0_oss" else None,
+            "mem0_llm_url": args.mem0_llm_url if args.backend == "mem0_oss" else None,
             "upii_row": UPII_ROWS[args.upii_row] if args.backend == "upii" else None,
             "upii_min_similarity": args.upii_min_similarity if args.backend == "upii" else None,
             "harness_memory_limit": getattr(args, "harness_memory_limit", None)}
@@ -910,7 +983,7 @@ def slice_plan(args) -> list[tuple[str, list[str]]]:
     base = ["--benchmark", "locomo", "--conversations", args.conversations,
             "--answerer-model", args.answerer_model, "--answerer-url", args.answerer_url,
             "--judge-model", args.judge_model, "--judge-url", args.judge_url,
-            "--categories", args.categories, "--top-k", str(args.top_k), "--mem0-llm", args.mem0_llm]
+            "--categories", args.categories, "--top-k", str(args.top_k)]
     if args.thinking:
         base.append("--thinking")
     if args.max_questions is not None:
@@ -920,7 +993,8 @@ def slice_plan(args) -> list[tuple[str, list[str]]]:
     configs = [("full_history", ["--backend", "full_history"]),
                ("no_context", ["--backend", "no_context"]),
                ("vector", ["--backend", "vector"]),
-               ("mem0_oss", ["--backend", "mem0_oss", "--mem0-original-cutoff", str(args.mem0_original_cutoff)]),
+               ("mem0_oss", ["--backend", "mem0_oss", "--mem0-original-cutoff", str(args.mem0_original_cutoff),
+                             "--mem0-llm", args.mem0_llm, "--mem0-llm-url", args.mem0_llm_url]),
                ("upii-no-threshold", ["--backend", "upii"]),
                ("upii-shipped", ["--backend", "upii", "--upii-row", "shipped"])]
     if args.upii_tuned_min_similarity is not None:
@@ -947,6 +1021,14 @@ def remaining_cap(cap: float, spend: dict) -> float:
     return round(cap - sum(spend.values()), 4)
 
 
+def slice_cap(slug: str, left: float) -> float:
+    """Cap for one configuration of the slice: what is left of the slice's cap, and never more
+    than that backend's own cap (US$24 for Mem0, US$15 for the others). Proposal pending
+    Maddy's answer on whether the slice should cap Mem0's share on its own."""
+    backend = "mem0_oss" if slug == "mem0_oss" else slug.split("-")[0]
+    return round(min(left, default_cap(backend)), 4)
+
+
 def print_slice_spend(spend: dict, cap: float) -> None:
     print("slice spend per configuration (estimated from list prices):")
     for slug, usd in spend.items():
@@ -965,7 +1047,7 @@ async def run_slice(args) -> dict:
                 stopped = f"slice cap reached before {slug}"
                 break
             print(f"== slice: {slug} (cap left ${left:.4f})", flush=True)
-            await amain(parse_args(argv + ["--max-spend-usd", f"{left:.4f}"]))
+            await amain(parse_args(argv + ["--max-spend-usd", f"{slice_cap(slug, left):.4f}"]))
             done.append(slug)
     except BudgetExceeded as e:
         stopped = f"{slug}: {e}"
@@ -1001,7 +1083,8 @@ async def amain(args) -> dict:
 
     global SPEND
     SPEND = None
-    if not (is_ollama(args.answerer_url) and is_ollama(args.judge_url)):
+    mem0_paid = args.backend == "mem0_oss" and args.mem0_llm_url == "openai"
+    if not (is_ollama(args.answerer_url) and is_ollama(args.judge_url)) or mem0_paid:
         SPEND = Spend(os.path.join(out_dir, "spend.json"), args.max_spend_usd, args.untracked_spend_usd)
         print(f"spend guard on: cap ${args.max_spend_usd:.2f}; {SPEND.line()}", flush=True)
     answer_tokens = AnswerTokens(os.path.join(out_dir, "answer_tokens.json"))
@@ -1012,6 +1095,11 @@ async def amain(args) -> dict:
     kwargs = {}
     if args.backend == "mem0_oss":
         kwargs = {"llm_model": args.mem0_llm, "ollama_url": ollama_root(MEM0_LLM_URL)}
+        if mem0_paid:
+            if not os.environ.get("OPENAI_API_KEY"):
+                raise SystemExit("OPENAI_API_KEY is not set (needed for --mem0-llm-url openai)")
+            kwargs = {"llm_model": args.mem0_llm, "llm_provider": "openai",
+                      "wrap_create": lambda create: guard_extraction(create, args.mem0_llm)}
     if args.backend == "upii":
         kwargs = {"min_similarity": args.upii_min_similarity}
     backend = make_backend(args.backend, **kwargs)
@@ -1047,6 +1135,7 @@ async def amain(args) -> dict:
         "judge": model_info(args.judge_url, args.judge_model),
         "thinking": args.thinking, "top_k": args.top_k,
         "spend": dict(SPEND.data, total_usd=round(SPEND.usd, 4)) if SPEND else None,
+        "mem0_config": getattr(backend, "config_record", None),
         "answer_prompt_tokens": answer_tokens.stats(),
         "context_guard_chars_per_token": CHARS_PER_TOKEN,
         "harness_commit": lock["harness"]["commit"],
