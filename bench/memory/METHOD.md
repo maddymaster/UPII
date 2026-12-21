@@ -50,7 +50,7 @@ question, prompt, judge and metric functions. Only the memory client is ours (`b
 |---|---|
 | `full_history` | Every turn, in conversation order; no retrieval. The baseline. |
 | `vector` | Cosine search over raw turns with upii's embedder (all-MiniLM-L6-v2); nothing else. |
-| `mem0_oss` | The `mem0ai` open-source library in process: local Ollama for fact extraction, MiniLM embeddings, on-disk Qdrant. Not Mem0's hosted platform. |
+| `mem0_oss` | The `mem0ai` open-source library in process: fact extraction with local Ollama (default) or OpenAI `gpt-4o-mini` (`--mem0-llm-url openai`), MiniLM embeddings, on-disk Qdrant. Not Mem0's hosted platform. |
 | `upii` | One temporary upii store per conversation; each session becomes one document through upii's production ingest path; upii's `SearchEngine.search`. No similarity threshold by default (`--upii-min-similarity` to apply one). |
 
 Where we depart from the harness, and why:
@@ -70,14 +70,35 @@ Where we depart from the harness, and why:
    (`reasoning_effort: none`), as for a non-reasoning model like gpt-4o-mini; `--thinking` turns it on.
 5. **mem0 OSS details.** Its SDK rejects the `timestamp` argument, so the session date is put in front of
    each message and in metadata. Its PostHog telemetry is switched off (`MEM0_TELEMETRY=False`) before
-   mem0 is imported, and the embedder loads the cached model offline.
+   mem0 is imported, and the embedder loads the cached model offline. With `--mem0-llm-url openai`,
+   extraction uses `gpt-4o-mini`, the model the Mem0 paper used for all its language model
+   operations (section 2.1). Settings and their sources:
+
+   | Setting | Value | Source |
+   |---|---|---|
+   | model | `gpt-4o-mini` | Mem0 paper, section 2.1 (set explicitly: mem0ai 2.2.1 would default to `gpt-5-mini`) |
+   | temperature | 0 | Mem0 paper, section 3.3: "Where applicable, unless otherwise specified, we set the temperature to 0" |
+   | top_p | 0.1 | Not in the paper: mem0ai 2.2.1 default |
+   | max_tokens | 2000 | Not in the paper: mem0ai 2.2.1 default |
+   | endpoint | `https://api.openai.com/v1` | Set explicitly, so `OPENAI_BASE_URL` cannot send calls elsewhere |
+   | recent messages m, similar memories s | 10, 10 | Fixed inside mem0ai 2.2.1; the paper's values (section 2.1) |
+
+   The full Mem0 configuration, these sources and the mem0ai version are recorded in every run's
+   summary (`mem0_config`). No API key is written there. The run refuses to start if
+   `OPENROUTER_API_KEY` is set, because mem0's OpenAI client would then send extraction to
+   OpenRouter.
 6. Harness ingest checkpoints go to a throwaway folder: backends live in memory, so every run ingests.
 7. **Spend guard for paid APIs.** Every call to a paid endpoint is counted from the response's
    `usage` and priced from `PRICES_PER_M` (OpenAI list prices; an unlisted paid model is refused).
+   This includes Mem0's extraction calls, which the mem0 library makes through its own client: the
+   runner wraps that client, so they are counted and capped like the answerer's and the judge's
+   calls, and are also shown on their own under `extraction` in `spend.json`.
+   `--untracked-spend-usd` is not needed for them; it remains only for resuming an older run.
    The running estimate is printed after every question and kept in `spend.json` across `--resume`.
-   The run stops when the estimate reaches `--max-spend-usd` (default US$15); the stop cannot be
-   swallowed by the harness's retry loop. It can overshoot by at most one call. Only public benchmark
-   text is sent.
+   The run stops when the estimate reaches `--max-spend-usd`. The default cap is US$24 for
+   `mem0_oss` and US$15 for every other backend. The stop cannot be swallowed by the harness's
+   retry loop or by mem0, and it stops the whole run, including a stop during Mem0's ingest. It can
+   overshoot by at most one call per call in flight. Only public benchmark text is sent.
 
 ## Models
 
@@ -90,9 +111,13 @@ for the answerer and the judge so neither grades itself. Temperature 0. Point th
 answerer with `--answerer-url` or the `UPII_BENCH_ANSWERER_URL` environment variable (default
 `http://127.0.0.1:11545/v1`), and at the judge with `--judge-url`.
 
-**OpenAI (paid):** `gpt-4o-mini` as answerer and judge via `--answerer-url openai --judge-url openai`
-and `OPENAI_API_KEY`. This sends the public benchmark text, never your own data, to OpenAI and costs
-money; the spend guard above caps it.
+**OpenAI (paid):** `gpt-4o-mini` as answerer and judge via `--answerer-url openai --judge-url openai`,
+and for Mem0's extraction via `--mem0-llm-url openai`, with `OPENAI_API_KEY`. This sends the public
+benchmark text, never your own data, to OpenAI and costs money; the spend guard above caps it.
+Only LoCoMo text goes to OpenAI: the runner refuses any OpenAI endpoint with `--benchmark
+longmemeval`, which stays on local models. OpenAI is never the default; each paid endpoint is named
+on the command line. OpenAI shuts `gpt-4o-mini` down on 14 January 2027, so runs that use it must
+finish before then.
 
 ## Comparing with published results
 
@@ -124,7 +149,7 @@ Limits to state next to any comparison with figures published elsewhere:
 - LLM judges can be wrong. Hand-check a sample of judgements (`regrade.py --sample`).
 - The context guard is an estimate; with another tokenizer, re-check the characters-per-token ratio.
 - `mem0_oss` with a large local extraction model is very slow, so a full LoCoMo run is not practical
-  this way. Its smoke test uses a fake memory.
+  this way. Its tests use a fake memory or a fake OpenAI response; no test makes a paid call.
 - Independent audits of LoCoMo judging have been reported; they are not verified here.
 
 ## Rerun
