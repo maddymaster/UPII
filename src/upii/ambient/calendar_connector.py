@@ -89,7 +89,6 @@ class CalendarConnector:
     def _route_to_staging(self, event: Dict, file_path: str) -> None:
         """Write a parsed calendar event to the staging inbox instead of LTM."""
         staging = self._staging_db()
-        event_id = staging.add_event("created", file_path)
         participants = list(event.get("participants", []))
         attendees_str = ", ".join(participants)
         meta = {
@@ -110,12 +109,10 @@ class CalendarConnector:
         content_hash = __import__("hashlib").sha256(
             content.encode("utf-8")
         ).hexdigest()
-        staging.add_staging_doc(
-            source_event_id=event_id,
-            file_path=file_path,
-            content=content,
-            content_hash=content_hash,
-            metadata=meta,
+        # The event and its content in one transaction, so the inbox can never see (and
+        # approve or reject) an event whose content is not written yet.
+        staging.add_event_with_staging_doc(
+            "created", file_path, content, content_hash, meta
         )
 
     def parse_to_items(self, file_path: str) -> List[Dict]:
