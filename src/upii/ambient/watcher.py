@@ -313,9 +313,11 @@ class FileSystemSource(Source):
             # Update cache
             self._cache[path] = (mtime, size, doc.content_hash)
 
-            # Stage it
-            event_id = self.storage.add_event(type, path)
-            self.storage.add_staging_doc(event_id, path, doc.content, doc.content_hash, doc.metadata)
+            # Stage it: the event and its content in one transaction, so the inbox can
+            # never see (and approve or reject) an event whose content is not written yet.
+            self.storage.add_event_with_staging_doc(
+                type, path, doc.content, doc.content_hash, doc.metadata
+            )
 
             self.storage.log_audit(self.name, "capture", {
                 "path": path,

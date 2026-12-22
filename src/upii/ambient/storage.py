@@ -2,7 +2,7 @@ import sqlite3
 import json
 import uuid
 import os
-from typing import Optional, Dict, List
+from typing import Optional, Dict, List, Tuple
 from upii.core.config import config
 from upii.core.logger import logger
 
@@ -110,6 +110,33 @@ class StagingDB:
         conn.close()
         return staging_id
         
+    def add_event_with_staging_doc(self, event_type: str, file_path: str, content: str,
+                                   content_hash: str, metadata: Dict) -> Tuple[str, str]:
+        """Record a capture: its event row and its staged document, in ONE transaction.
+
+        A reader (the inbox, the HTTP API, another process) sees both rows or neither, so a
+        capture can never be approved or rejected before its staged content is written. If
+        either insert fails, neither row is kept. Returns ``(event_id, staging_id)``.
+        """
+        event_id = str(uuid.uuid4())
+        staging_id = str(uuid.uuid4())
+        conn = sqlite3.connect(self.db_path)
+        try:
+            with conn:  # commits both inserts together, or rolls both back
+                conn.execute(
+                    "INSERT INTO events (event_id, event_type, file_path) VALUES (?, ?, ?)",
+                    (event_id, event_type, file_path),
+                )
+                conn.execute(
+                    """INSERT INTO staging_docs
+                       (staging_id, source_event_id, file_path, content_hash, parsed_content, metadata)
+                       VALUES (?, ?, ?, ?, ?, ?)""",
+                    (staging_id, event_id, file_path, content_hash, content, json.dumps(metadata)),
+                )
+        finally:
+            conn.close()
+        return event_id, staging_id
+
     def get_pending_events(self) -> List[Dict]:
         conn = sqlite3.connect(self.db_path)
         conn.row_factory = sqlite3.Row
