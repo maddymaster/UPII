@@ -72,3 +72,38 @@ jobs:
         run: |
           pip install dist/*.whl
           upii --help
+
+  bench:
+    name: bench/memory tests (offline)
+    runs-on: ubuntu-latest
+    env:
+      HF_HOME: ${{ github.workspace }}/.hf-cache
+      # No paid or hosted model can be reached from this job.
+      ANTHROPIC_API_KEY: ""
+      OPENAI_API_KEY: ""
+      GEMINI_API_KEY: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: bench/memory/requirements.txt
+
+      - name: Cache the embedding model
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/.hf-cache
+          key: hf-minilm-${{ runner.os }}
+
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e . -r bench/memory/requirements.txt
+
+      - name: Fetch the pinned harness and dataset
+        run: python bench/memory/fetch.py
+
+      - name: Run the benchmark tests
+        run: pytest bench/memory/tests -q
