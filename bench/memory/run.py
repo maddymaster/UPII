@@ -128,15 +128,28 @@ class Spend:
     the mem0 library's own client, from worker threads) are also counted on their own under
     ``extraction``. A lock keeps the counts right when calls finish on several threads."""
 
-    def __init__(self, path: str, cap_usd: float, untracked_usd: float = 0.0):
+    def __init__(self, path: str, cap_usd: float, untracked_usd: float = 0.0,
+                 resumed: bool = False):
         self.path, self.cap = path, cap_usd
         self.lock = threading.RLock()
         self.data = {"input_tokens": 0, "output_tokens": 0, "calls": 0, "usd": 0.0,
                      "untracked_usd": 0.0, "cap_usd": cap_usd, "extraction": _empty_extraction()}
+        earlier = None
         if os.path.exists(path):
             with open(path, encoding="utf-8") as f:
-                self.data.update(json.load(f))
+                earlier = json.load(f)
+            self.data.update(earlier)
         self.data.setdefault("extraction", _empty_extraction())
+        # cap_usd is the cap in force for this run. Every cap a run of this name was started
+        # with is kept, in order, in cap_history: a resumed run adds an entry and never
+        # replaces an earlier one. A spend.json written before cap_history existed gives
+        # its saved cap as the first entry.
+        history = list(self.data.get("cap_history") or [])
+        if earlier is not None and not history and "cap_usd" in earlier:
+            history.append({"cap_usd": earlier["cap_usd"], "resumed": False, "started": None})
+        history.append({"cap_usd": cap_usd, "resumed": bool(resumed),
+                        "started": datetime.now(timezone.utc).isoformat(timespec="seconds")})
+        self.data["cap_history"] = history
         self.data["cap_usd"] = cap_usd
         if untracked_usd and not self.data.get("untracked_usd"):
             self.data["untracked_usd"] = untracked_usd
@@ -784,6 +797,23 @@ def _p(d: dict | None, unit: str = "") -> str:
     return f"p50 {d['p50']:,}{unit}, p95 {d['p95']:,}{unit} (n {d['n']})" if d else "not recorded"
 
 
+def _cap_entry(e: dict) -> str:
+    when = "start" if not e.get("resumed") else "resumed"
+    at = f" {e['started']}" if e.get("started") else ""
+    return f"${e['cap_usd']:.2f} ({when}{at})"
+
+
+def run_history_lines(s: dict) -> list:
+    """REPORT.md lines saying whether the run was resumed, and every spend cap it ran under."""
+    lines = [("- **Resumed run:** this report was written by a run started with `--resume`; "
+              "results saved in raw/ by earlier runs of this name are included")
+             if s.get("resumed") else "- Resumed run: no (started fresh)"]
+    hist = (s.get("spend") or {}).get("cap_history") or []
+    if hist:
+        lines.append("- Spend cap history (oldest first): " + "; ".join(_cap_entry(e) for e in hist))
+    return lines
+
+
 def write_report(out_dir: str, summary: dict) -> str:
     with open(os.path.join(out_dir, "summary.json"), "w", encoding="utf-8") as f:
         json.dump(summary, f, indent=2, sort_keys=True)
@@ -845,6 +875,7 @@ def write_report(out_dir: str, summary: dict) -> str:
         f"- upii commit `{s['upii_commit']}`{' (with local changes)' if s['upii_dirty'] else ''}",
         f"- Python {s['python']}, {s['platform']}; packages {s['packages']}",
         f"- Started {s['started']}, finished {s['finished']}",
+        *run_history_lines(s),
         "",
         "## Metrics (harness output, per cell)",
         "",
@@ -1085,7 +1116,8 @@ async def amain(args) -> dict:
     SPEND = None
     mem0_paid = args.backend == "mem0_oss" and args.mem0_llm_url == "openai"
     if not (is_ollama(args.answerer_url) and is_ollama(args.judge_url)) or mem0_paid:
-        SPEND = Spend(os.path.join(out_dir, "spend.json"), args.max_spend_usd, args.untracked_spend_usd)
+        SPEND = Spend(os.path.join(out_dir, "spend.json"), args.max_spend_usd, args.untracked_spend_usd,
+                      resumed=args.resume)
         print(f"spend guard on: cap ${args.max_spend_usd:.2f}; {SPEND.line()}", flush=True)
     answer_tokens = AnswerTokens(os.path.join(out_dir, "answer_tokens.json"))
     answerer = make_llm(args.answerer_model, args.answerer_url, args.thinking, record=answer_tokens,
@@ -1134,6 +1166,7 @@ async def amain(args) -> dict:
         "answerer": model_info(args.answerer_url, args.answerer_model),
         "judge": model_info(args.judge_url, args.judge_model),
         "thinking": args.thinking, "top_k": args.top_k,
+        "resumed": bool(args.resume),
         "spend": dict(SPEND.data, total_usd=round(SPEND.usd, 4)) if SPEND else None,
         "mem0_config": getattr(backend, "config_record", None),
         "answer_prompt_tokens": answer_tokens.stats(),
