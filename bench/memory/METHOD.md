@@ -72,16 +72,28 @@ Where we depart from the harness, and why:
    each message and in metadata. Its PostHog telemetry is switched off (`MEM0_TELEMETRY=False`) before
    mem0 is imported, and the embedder loads the cached model offline. With `--mem0-llm-url openai`,
    extraction uses `gpt-4o-mini`, the model the Mem0 paper used for all its language model
-   operations (section 2.1). Settings and their sources:
+   operations (section 2.1).
 
-   | Setting | Value | Source |
-   |---|---|---|
-   | model | `gpt-4o-mini` | Mem0 paper, section 2.1 (set explicitly: mem0ai 2.2.1 would default to `gpt-5-mini`) |
-   | temperature | 0 | Mem0 paper, section 3.3: "Where applicable, unless otherwise specified, we set the temperature to 0" |
-   | top_p | 0.1 | Not in the paper: mem0ai 2.2.1 default |
-   | max_tokens | 2000 | Not in the paper: mem0ai 2.2.1 default |
-   | endpoint | `https://api.openai.com/v1` | Set explicitly, so `OPENAI_BASE_URL` cannot send calls elsewhere |
-   | recent messages m, similar memories s | 10, 10 | Fixed inside mem0ai 2.2.1; the paper's values (section 2.1) |
+   **Library version.** Mem0 runs here on mem0ai 2.2.1, the current open-source library
+   (pinned in `requirements.txt`). That is not the version behind the paper: the evaluation code
+   Mem0 released with the paper is mem0 v0.1.100 (`evaluation/` at tag `v0.1.100` of
+   mem0ai/mem0). The library changed between the two, so results here are for mem0ai 2.2.1 and
+   are not a re-run of the paper's system.
+
+   Settings and their sources. "Checked" means the value was compared with the paper or with its
+   released evaluation code; "library default" means neither gives a value, so mem0ai 2.2.1's own
+   default is used.
+
+   | Setting | Value | Checked or library default | Source |
+   |---|---|---|---|
+   | model | `gpt-4o-mini` | Checked | Mem0 paper, section 2.1 (set explicitly: mem0ai 2.2.1 would default to `gpt-5-mini`) |
+   | recent messages m | 10 | Checked | Mem0 paper, section 2.1; fixed inside mem0ai 2.2.1 |
+   | similar memories s | 10 | Checked | Mem0 paper, section 2.1; fixed inside mem0ai 2.2.1 |
+   | temperature | 0 | Checked | Mem0 paper, section 3.3: "Where applicable, unless otherwise specified, we set the temperature to 0" (a general statement, not one about extraction alone) |
+   | top_k (memories retrieved per question) | 30 | Checked | Not in the paper's text; from the released evaluation code, v0.1.100 (`--top_k 30` in `evaluation/Makefile` and the README). This harness retrieves `--top-k` memories (default 200) and scores token budgets; the cell closest to the paper's setting is `--mem0-original-cutoff 30` |
+   | top_p | 0.1 | Library default | Not in the paper or the evaluation code: mem0ai 2.2.1 default |
+   | max_tokens | 2000 | Library default | Not in the paper or the evaluation code: mem0ai 2.2.1 default |
+   | endpoint | `https://api.openai.com/v1` | Not a paper setting | Set explicitly, so `OPENAI_BASE_URL` cannot send calls elsewhere |
 
    The full Mem0 configuration, these sources and the mem0ai version are recorded in every run's
    summary (`mem0_config`). No API key is written there. The run refuses to start if
@@ -95,6 +107,9 @@ Where we depart from the harness, and why:
    calls, and are also shown on their own under `extraction` in `spend.json`.
    `--untracked-spend-usd` is not needed for them; it remains only for resuming an older run.
    The running estimate is printed after every question and kept in `spend.json` across `--resume`.
+   A run started with `--resume` is marked `"resumed": true` in `summary.json` and says so in
+   `REPORT.md`. Every cap the run was started with is kept in order in `cap_history` (in
+   `spend.json` and the summary's `spend`) and listed in `REPORT.md`; `cap_usd` is the cap in force.
    The run stops when the estimate reaches `--max-spend-usd`. The default cap is US$24 for
    `mem0_oss` and US$15 for every other backend. The stop cannot be swallowed by the harness's
    retry loop or by mem0, and it stops the whole run, including a stop during Mem0's ingest. It can

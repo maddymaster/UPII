@@ -23,7 +23,11 @@ Versions remain `0.x` until signed installers ship as `v1.0.0`.
   their own in `spend.json`, so `--untracked-spend-usd` is no longer needed for them. Default caps
   are per backend: US$24 for `mem0_oss`, US$15 for the others. Local Ollama stays the default.
   LongMemEval refuses every OpenAI endpoint (only LoCoMo text goes to OpenAI). The run refuses to
-  start with `OPENROUTER_API_KEY` set, which would reroute mem0's calls. Offline tests only; no paid
+  start with `OPENROUTER_API_KEY` set, which would reroute mem0's calls. A run started with
+  `--resume` is marked `resumed` in `summary.json` and in `REPORT.md`, and keeps every spend cap it
+  was started with in `cap_history` instead of overwriting the earlier cap. METHOD.md states that
+  Mem0 runs on mem0ai 2.2.1, not the v0.1.100 evaluation code released with the paper, and marks
+  which settings were checked and which are library defaults. Offline tests only; no paid
   calls (T-091).
 - `bench/memory`: context budgets instead of item cutoffs. Every backend except full history is
   answered at token budgets of the memory block (1,000, 2,000, 4,000 and 8,000 tokens, headline

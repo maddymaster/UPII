@@ -350,3 +350,53 @@ def test_local_extraction_needs_no_guard(fake_run):
     assert summary["spend"] is None
     assert "wrap_create" not in fake_run.seen
     assert summary["mem0_config"]["config"]["llm"]["provider"] == "ollama"
+
+
+# -- resumed runs: marker and cap history ---------------------------------------------------
+def test_spend_keeps_every_cap_a_resumed_run_was_started_with(tmp_path):
+    p = str(tmp_path / "spend.json")
+    first = runner.Spend(p, cap_usd=15.0)
+    first.add("gpt-4o-mini", 1000, 100)
+    again = runner.Spend(p, cap_usd=24.0, resumed=True)
+    assert again.data["cap_usd"] == 24.0 and again.cap == 24.0  # the cap in force now
+    hist = json.load(open(p))["cap_history"]
+    assert [(e["cap_usd"], e["resumed"]) for e in hist] == [(15.0, False), (24.0, True)]
+    assert all(e["started"] for e in hist)
+    assert again.data["calls"] == 1  # counting carried on
+
+
+def test_spend_json_from_before_cap_history_keeps_its_saved_cap(tmp_path):
+    p = tmp_path / "spend.json"
+    p.write_text(json.dumps({"input_tokens": 0, "output_tokens": 0, "calls": 0, "usd": 0.0,
+                             "untracked_usd": 0.0, "cap_usd": 15.0}))
+    runner.Spend(str(p), cap_usd=24.0, resumed=True)
+    hist = json.load(open(p))["cap_history"]
+    assert [(e["cap_usd"], e["resumed"]) for e in hist] == [(15.0, False), (24.0, True)]
+    assert hist[0]["started"] is None  # not recorded by the older format
+
+
+def test_resumed_run_is_marked_and_reports_its_cap_history(fake_run):
+    out = fake_run.root / "results" / "res"
+    with pytest.raises(runner.BudgetExceeded):
+        arun(runner.amain(runner.parse_args(["--name", "res", *RUN_ARGS, "--max-spend-usd", "0.005"])))
+    summary = arun(runner.amain(runner.parse_args(
+        ["--name", "res", *RUN_ARGS, "--max-spend-usd", "5", "--resume"])))
+    on_disk = json.load(open(out / "summary.json"))
+    for s in (summary, on_disk):
+        assert s["resumed"] is True
+        assert [(e["cap_usd"], e["resumed"]) for e in s["spend"]["cap_history"]] == [
+            (0.005, False), (5.0, True)]
+        assert s["spend"]["cap_usd"] == 5.0
+    report = (out / "REPORT.md").read_text()
+    assert "**Resumed run:**" in report and "`--resume`" in report
+    assert "Spend cap history (oldest first): $0.01 (start " in report  # 0.005 to 2 places
+    assert "$5.00 (resumed " in report
+
+
+def test_fresh_run_is_marked_not_resumed(fake_run):
+    summary = arun(runner.amain(runner.parse_args(["--name", "fresh", *RUN_ARGS])))
+    assert summary["resumed"] is False
+    assert [(e["cap_usd"], e["resumed"]) for e in summary["spend"]["cap_history"]] == [(24.0, False)]
+    report = (fake_run.root / "results" / "fresh" / "REPORT.md").read_text()
+    assert "- Resumed run: no (started fresh)" in report
+    assert "Spend cap history (oldest first): $24.00 (start " in report
