@@ -90,7 +90,7 @@ Where we depart from the harness, and why:
    | recent messages m | 10 | Checked | Mem0 paper, section 2.1; fixed inside mem0ai 2.2.1 |
    | similar memories s | 10 | Checked | Mem0 paper, section 2.1; fixed inside mem0ai 2.2.1 |
    | temperature | 0 | Checked | Mem0 paper, section 3.3: "Where applicable, unless otherwise specified, we set the temperature to 0" (a general statement, not one about extraction alone) |
-   | top_k (memories retrieved per question) | 30 | Checked | Not in the paper's text; from the released evaluation code, v0.1.100 (`--top_k 30` in `evaluation/Makefile` and the README). This harness retrieves `--top-k` memories (default 200) and scores token budgets; the cell closest to the paper's setting is `--mem0-original-cutoff 30` |
+   | top_k (memories retrieved per question) | 30 | Checked | The paper does not state how many memories were retrieved per question. Its released evaluation code (mem0 v0.1.100, evaluation/run_experiments.py:33) searches with top_k = 30, so one Mem0 cell uses 30. Mem0 itself is run on mem0ai 2.2.1, the current library, not on that version. |
    | top_p | 0.1 | Library default | Not in the paper or the evaluation code: mem0ai 2.2.1 default |
    | max_tokens | 2000 | Library default | Not in the paper or the evaluation code: mem0ai 2.2.1 default |
    | endpoint | `https://api.openai.com/v1` | Not a paper setting | Set explicitly, so `OPENAI_BASE_URL` cannot send calls elsewhere |
