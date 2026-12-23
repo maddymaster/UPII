@@ -290,7 +290,7 @@ CATS = ["multi_hop", "single_hop"]
 
 
 def _write_run(root, slug, configuration, cells, *, benchmark="locomo", paper=True,
-               mem0_cutoff=None, drop_category=None, n=4):
+               mem0_cutoff=None, drop_category=None, n=4, split="test"):
     d = root / slug
     (d / "raw").mkdir(parents=True)
     metrics = {}
@@ -314,6 +314,7 @@ def _write_run(root, slug, configuration, cells, *, benchmark="locomo", paper=Tr
         "benchmark": benchmark, "configuration": configuration, "cells": cells, "metrics": metrics,
         "budgets": [1000, 2000, 4000, 8000], "headline_budget": 4000,
         "mem0_original_cutoff": mem0_cutoff,
+        "split": split if benchmark == "locomo" else None,
         "latency": {"retrieval_ms": {"n": n, "p50": 12.0, "p95": 30.0, "mean": 15.0}}}))
     return d
 

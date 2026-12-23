@@ -51,13 +51,14 @@ question, prompt, judge and metric functions. Only the memory client is ours (`b
 | `full_history` | Every turn, in conversation order; no retrieval. The baseline. |
 | `vector` | Cosine search over raw turns with upii's embedder (all-MiniLM-L6-v2); nothing else. |
 | `mem0_oss` | The `mem0ai` open-source library in process: fact extraction with local Ollama (default) or OpenAI `gpt-4o-mini` (`--mem0-llm-url openai`), MiniLM embeddings, on-disk Qdrant. Not Mem0's hosted platform. |
-| `upii` | One temporary upii store per conversation; each session becomes one document through upii's production ingest path; upii's `SearchEngine.search`. No similarity threshold by default (`--upii-min-similarity` to apply one). |
+| `upii` | One temporary upii store per conversation; each session becomes one document through upii's production ingest path; upii's `SearchEngine.search`. Three rows: "no threshold" (no similarity threshold), "shipped (0.20)" (upii's default threshold, at the headline budget only) and "tuned" (a threshold chosen on the development conversations). |
+| `no_context` | Stores nothing and returns no memories; the answer prompt shows "(No relevant memories found)". Shows what the answering model gets right without any retrieved context. |
 
 Where we depart from the harness, and why:
 
-1. **Full history sees everything.** The harness's answer prompt keeps the top 200 memories. A
-   LoCoMo conversation has 369–689 turns, so for `full_history` the runner lifts that limit and uses
-   one unlimited cutoff. The other backends use the harness's cutoffs (10, 20, 50, 200).
+1. **Context budgets, not item cutoffs.** Backends return different kinds of items (raw turns, extracted facts, chunks), so a cutoff of N items gives them very different amounts of context. Every backend except `full_history` is therefore answered at budgets of 1,000, 2,000, 4,000 and 8,000 tokens of the memory block, counted with one tokenizer (`o200k_base`) for every backend; 4,000 is the headline budget. Results are taken in rank order until the first one that does not fit; the harness then sorts them by date, as it always does. The memory block is measured on the prompt the harness renders. The harness's 200-memory prompt cap is lifted so a budget can be filled. `full_history` stays the one unbudgeted reference row: it sees every turn.
+
+   1a. **One Mem0 cell at the harness's original cutoff.** `mem0_oss` is also answered at the harness's original item cutoff (`--mem0-original-cutoff`, recorded in the run summary and fixed in the pre-registration before any scored run), so one Mem0 row is the closest like-for-like with the paper's setting. The cutoff is 30, from the paper's released evaluation code (github.com/mem0ai/mem0, `evaluation/`, tag `v0.1.100`, `--top_k` default 30; see the top_k row in departure 5). A second cell at 200, the pinned harness's default, is run only if the spend cap allows.
 2. **Failed model calls stop the run.** The harness scores an empty answer or a missing judge verdict
    as WRONG, so a dropped connection silently lowers the score. The runner raises instead; saved
    questions are kept and `--resume` continues. If a model server cannot be reached at all, the run
@@ -114,6 +115,56 @@ Where we depart from the harness, and why:
    `mem0_oss` and US$15 for every other backend. The stop cannot be swallowed by the harness's
    retry loop or by mem0, and it stops the whole run, including a stop during Mem0's ingest. It can
    overshoot by at most one call per call in flight. Only public benchmark text is sent.
+8. **Latency.** The upii store is built before timing starts, not inside the first timed search. Retrieval is timed per question and each answer call is timed on its own; the load average is recorded at the start and end of each run. Reports give retrieval p50 and p95. Latency measured on a shared or busy machine is reported as such. Answer-call times from hosted runs are recorded but not reported as latency. End-to-end latency is reported only from the local idle-machine run.
+9. **Result tables.** `tables.py` writes the result tables from finished runs: every configuration and cell including the no-context row, every scored category, both judges for LoCoMo, tokens per answer, retrieval time, bootstrap 95% intervals over questions and a link to each run's report. It refuses to write a table with any missing cell, so no configuration or category can be left out of what is reported.
+10. **Pre-flight slice.** Before a scored run, `run.py --slice` runs one conversation for every configuration under one spend cap and prints the spend per configuration.
+
+## Pre-registered split and tuning
+
+Fixed before any scored run, so that nothing reported was chosen by looking at the reported
+results.
+
+- **Split by conversation.** Dev = LoCoMo conversations 0, 1 and 2; test = conversations 3 to 9.
+  A run covers one side, never both: `run.py` runs the test conversations by default, takes
+  `--conversations 0,1,2` for a dev run, and refuses a list that mixes the two. Every summary,
+  report and table states its side. Reported results are test results; dev results are labelled
+  dev ("development set, not a test result").
+- **upii rows.** "no threshold", "shipped (0.20)" and "tuned". The shipped (0.20) row runs at the
+  headline budget (4,000) only, and so does the pre-flight slice. The tuned row runs on the test
+  conversations only, and `tables.py` refuses it in a dev table.
+- **Tuning uses retrieval only, on dev only.** `tune.py` sets the tuned threshold without any
+  answerer or judge call, so it costs nothing and sees no score. It ingests the dev conversations
+  with the harness's own ingest code, searches every question in categories 1–4 once per
+  candidate threshold (no threshold, 0.10, 0.15, 0.20, 0.25, 0.30, 0.35, 0.40), and takes results
+  for each token budget with the same budget rule and memory block as `run.py`. It refuses the
+  test conversations.
+- **Selection metric: evidence-hit rate.** A question is a hit at a budget only when every one of
+  its evidence turns (LoCoMo's `evidence` ids) appears in full in the memory block that fits the
+  budget; the rate where at least one evidence turn appears is reported beside it, with the memory
+  tokens used. A threshold only removes results, so it can never raise the hit rate; the rule is
+  therefore: at the headline budget, choose the highest candidate whose dev evidence-hit rate is at
+  most 1 percentage point below "no threshold", and break ties by fewer mean memory tokens. If every
+  candidate costs more than a point, the tuned threshold is "no threshold".
+- **Tuning log.** `tune.py` writes `tuning_log.json` and `TUNING.md`: the candidates, the selection
+  metric and rule, every candidate's result at every budget, the questions left out (no evidence,
+  or an evidence id that is not a turn) and the chosen value, with the upii and harness commits.
+- **Pinned code.** `run.py` and `tune.py` refuse to start when `src/` or `bench/memory/` has
+  uncommitted or untracked changes, so the commit in each summary is the code that ran. The
+  pre-registration record (the split, the budgets and headline budget, the Mem0 cutoff, the upii
+  rows and labels, the run plan, the upii commit and the `HARNESS.lock` checksums) and the tuning
+  log are committed before the first scored run.
+
+## Self-judging and contamination
+
+- **Self-judging.** In the hosted runs `gpt-4o-mini` is both the answerer and the judge, so the
+  judge grades answers written by its own model. That may favour those answers; the size of the
+  effect is not measured here. Two checks are reported beside the harness judge: the re-grade with
+  the paper's judge prompt (`regrade.py`) and agreement with human labels on a blind sample of
+  answers mixed across configurations.
+- **Contamination.** LoCoMo has been public since 2024 and may be in the training data of the
+  answering models, so a model may answer some questions without the memories it is given. The
+  no-context row measures what the answering model gets right with no retrieved context; every
+  other row should be read against it.
 
 ## Models
 
@@ -166,6 +217,9 @@ Limits to state next to any comparison with figures published elsewhere:
 - `mem0_oss` with a large local extraction model is very slow, so a full LoCoMo run is not practical
   this way. Its tests use a fake memory or a fake OpenAI response; no test makes a paid call.
 - Independent audits of LoCoMo judging have been reported; they are not verified here.
+- The evidence-hit rate matches text, not ids: an evidence turn whose words also occur in another
+  turn can count as found, and a turn cut in two by a chunk boundary counts as missing. It is used
+  only to choose the threshold on dev, never as a reported result.
 
 ## Rerun
 
@@ -174,7 +228,9 @@ python3.12 -m venv bench/memory/.venv
 bench/memory/.venv/bin/pip install -e . -r bench/memory/requirements.txt
 bench/memory/.venv/bin/python bench/memory/fetch.py
 export UPII_BENCH_ANSWERER_URL=http://127.0.0.1:11434/v1   # your local OpenAI-compatible server
-bench/memory/.venv/bin/python bench/memory/run.py --benchmark locomo --backend full_history --name locomo-full-local
+bench/memory/.venv/bin/python bench/memory/tune.py --name tune-dev   # retrieval only, dev conversations
+bench/memory/.venv/bin/python bench/memory/run.py --benchmark locomo --backend vector --name locomo-vector-local
+bench/memory/.venv/bin/python bench/memory/tables.py --benchmark locomo --out bench/memory/results/tables-locomo.md --from bench/memory/results/<folder>
 bench/memory/.venv/bin/python -m pytest bench/memory/tests -q   # offline tests
 ```
 
