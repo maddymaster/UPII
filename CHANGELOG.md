@@ -165,6 +165,24 @@ Versions remain `0.x` until signed installers ship as `v1.0.0`.
   that have no matching `staging_docs` row as orphaned, returns a remediation hint;
   preserves T-043 — no sentence_transformers, huggingface_hub or torch imported.
 
+### Fixed
+
+- API error responses: unresolvable dict-key locations in `_response_location` are now
+  replaced with `<key>` (for example `response.weights.<key>`) so no input value leaks
+  into the body or log; an integer key used as a dict key (not list index) is correctly
+  sanitized to `<key>`; the string `"response"` kept as a dict key deep in a path is now
+  replaced with `<key>` (only the root `"response"` at index 0 is preserved); and
+  `_response_location` failures are wrapped in try/except so the original exception text
+  cannot leak into logs or response bodies. `docs/api.md` documents the `<key>` placeholder.
+- `bench/memory/run.py`: `select_within_budget` uses a forward walk instead of bisection,
+  so it stops at the first item that does not fit regardless of whether later items shrink;
+  non-monotone token counts no longer cause wrong budget selection. `test_cells_tables.py`
+  adds tests for the QA example and for normal monotone growth.
+- `bench/memory/tables.py`: docstring clarified that `full_history` and `no_context` are
+  both unbudgeted references (not "unbudgeted reference" only for one). `test_cells_tables.py`
+  asserts `rc == 2` (not `rc != 0`) on refusal tests and adds a multi-gap test that checks
+  every gap is listed.
+
 ### Changed
 
 - HTTP API (`upii serve`): error responses no longer carry exception text, paths or hostnames.
