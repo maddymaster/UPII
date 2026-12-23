@@ -217,3 +217,44 @@ def remove_document(db, vector_store, *, path: Optional[str] = None, content_has
             vector_store.delete(res["doc_id"])
             removed += len(res["chunk_ids"])
     return removed
+
+
+def repair_chunk_links(db, vector_store, *, batch: int = 10_000) -> dict:
+    """Add the SQLite chunk rows that stores written before T-102 lost.
+
+    Before chunks were keyed by (chunk_id, doc_id), two documents holding the same text
+    shared one SQLite row, owned by the document ingested last; deleting or editing
+    that document then dropped the row while the other document's vectors stayed. The
+    vector store always kept one row per document, so it is the record to repair from.
+
+    For every vector row whose document still exists and has no SQLite row for that
+    chunk, a row is added with the vector row's text, ``chunk_index = -1`` and NULL
+    offsets: the chunk's position in that document was never stored (re-ingesting the
+    file with ``--force`` restores it). Vector rows whose document no longer exists are
+    counted as orphans and left as they are. Nothing is deleted; a second run adds 0.
+
+    Returns ``{"added": int, "orphans": int}``.
+    """
+    rows = vector_store.chunk_rows()
+    conn = db.get_connection()
+    try:
+        live = {r[0] for r in conn.execute("SELECT doc_id FROM documents")}
+        have = set(conn.execute("SELECT chunk_id, doc_id FROM chunks").fetchall())
+        missing, orphans = {}, 0
+        for r in rows:
+            key = (r["id"], r["doc_id"])
+            if r["doc_id"] not in live:
+                orphans += 1
+            elif key not in have and key not in missing:
+                missing[key] = r["text"]
+        items = [(cid, did, -1, text, 0, None, None) for (cid, did), text in missing.items()]
+        for i in range(0, len(items), batch):
+            conn.executemany(
+                "INSERT OR IGNORE INTO chunks (chunk_id, doc_id, chunk_index, text, token_count, "
+                "start_offset, end_offset) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                items[i:i + batch],
+            )
+            conn.commit()
+        return {"added": len(items), "orphans": orphans}
+    finally:
+        conn.close()

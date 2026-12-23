@@ -302,8 +302,22 @@ class LocalVectorStore:
             return chunks
         except Exception as e:
             raise StorageError(f"LanceDB search error: {e}")
+    def chunk_rows(self) -> List[Dict[str, str]]:
+        """Every row's ``id``, ``doc_id`` and ``text`` (never the vectors), for repair."""
+        table = self._get_table()
+        if table is None:
+            return []
+        try:
+            t = table.search().select(["id", "doc_id", "text"]).limit(None).to_arrow()
+        except Exception as e:
+            raise StorageError(f"LanceDB read error: {e}")
+        return [{"id": i, "doc_id": d, "text": x} for i, d, x in
+                zip(t.column("id").to_pylist(), t.column("doc_id").to_pylist(),
+                    t.column("text").to_pylist())]
+
     def search_scored(
-        self, query_vec: List[float], limit: int = 5, where_clause: Optional[str] = None
+        self, query_vec: List[float], limit: int = 5, where_clause: Optional[str] = None,
+        distinct: bool = True,
     ) -> List[Dict[str, Any]]:
         """Like :meth:`search` but keeps the similarity distance and timestamp.
 
@@ -313,34 +327,62 @@ class LocalVectorStore:
         rehydrator needs the distance for the *semantic* signal and the ingest
         timestamp for the *temporal* recency signal, both of which the plain
         :meth:`search` discards.
+
+        ``distinct=True`` (the default) returns up to ``limit`` *different* chunk ids. A chunk held by
+        many documents has one row per document, and those copies would otherwise fill
+        the whole result. Ids already returned are excluded from the next query
+        (``id NOT IN (...)``, applied before the vector search), so each extra query
+        adds at least one new id or finds the store exhausted: at most ``limit`` queries,
+        usually one. All copies of an id that came back are returned, so the caller sees
+        every document the result came from. ``distinct=False`` returns the raw rows.
         """
         table = self._get_table()
         if table is None:
             return []
         try:
-            query = table.search(query_vec).limit(limit)
-            if where_clause:
-                query = query.where(where_clause)
+            if not distinct:
+                return [self._scored(r) for r in self._query(table, query_vec, limit, where_clause)]
             out: List[Dict[str, Any]] = []
-            for row in query.to_list():  # dicts, no pandas dependency
-                dist = row.get("_distance")
-                out.append(
-                    {
-                        "chunk": Chunk(
-                            doc_hash=row["doc_id"],
-                            chunk_hash=row["id"],
-                            text=row["text"],
-                            start_char=0,
-                            end_char=0,
-                            embedding=None,
-                        ),
-                        "distance": float(dist) if dist is not None else None,
-                        "timestamp": row.get("timestamp"),
-                    }
-                )
+            seen: List[str] = []
+            while len(seen) < limit:
+                want = limit - len(seen)
+                where = where_clause
+                if seen:
+                    quoted = ",".join("'" + c.replace("'", "''") + "'" for c in seen)
+                    excl = f"id NOT IN ({quoted})"
+                    where = f"({where_clause}) AND {excl}" if where_clause else excl
+                rows = self._query(table, query_vec, want, where, prefilter=True)
+                new_ids = list(dict.fromkeys(r["id"] for r in rows if r["id"] not in seen))
+                out.extend(self._scored(r) for r in rows if r["id"] in new_ids)
+                seen.extend(new_ids)
+                if len(rows) < want or not new_ids:
+                    break  # no more rows for this query
             return out
         except Exception as e:
             raise StorageError(f"LanceDB search error: {e}")
+
+    @staticmethod
+    def _query(table, query_vec, limit, where, prefilter=False) -> List[Dict[str, Any]]:
+        query = table.search(query_vec).limit(limit)
+        if where:
+            query = query.where(where, prefilter=True) if prefilter else query.where(where)
+        return query.to_list()  # dicts, no pandas dependency
+
+    @staticmethod
+    def _scored(row) -> Dict[str, Any]:
+        dist = row.get("_distance")
+        return {
+            "chunk": Chunk(
+                doc_hash=row["doc_id"],
+                chunk_hash=row["id"],
+                text=row["text"],
+                start_char=0,
+                end_char=0,
+                embedding=None,
+            ),
+            "distance": float(dist) if dist is not None else None,
+            "timestamp": row.get("timestamp"),
+        }
 
     def count(self) -> int:
         table = self._get_table()

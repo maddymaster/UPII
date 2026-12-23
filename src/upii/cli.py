@@ -435,6 +435,31 @@ def doctor():
         console.print("\n[bold green]doctor: PASS[/bold green]")
 
 
+@app.command("repair-chunks")
+def repair_chunks():
+    """Add chunk rows a store written before shared-chunk ownership lost (T-102).
+
+    Reads the vector store, never changes it, and deletes nothing. Back up upii.db first.
+    """
+    from upii.core.errors import StorageError
+    from upii.ingestion.pipeline import repair_chunk_links
+    from upii.storage.db import DB
+    from upii.storage.vector import LocalVectorStore
+
+    try:
+        db = DB()
+        db.init_db()  # migrates the chunks table first, if needed
+        report = repair_chunk_links(db, LocalVectorStore())
+    except StorageError as e:
+        console.print(f"[red]Could not repair chunk links:[/red] {e}")
+        raise typer.Exit(code=1)
+    console.print(f"Repaired chunk links: {report['added']} added, {report['orphans']} vector rows "
+                  "without a document (left as they are).")
+    if report["added"]:
+        console.print("[dim]Repaired rows have no stored position (chunk_index -1); re-ingest a file "
+                      "with --force to restore it.[/dim]")
+
+
 
 
 

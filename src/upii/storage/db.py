@@ -8,6 +8,59 @@ from upii.core.config import config
 from upii.core.types import Document, Chunk, Task
 from upii.core.errors import StorageError
 
+# Chunk rows are keyed by (chunk_id, doc_id): a chunk id is a hash of its text only, so
+# two documents holding the same text share the id, and each keeps its own row (its own
+# position, and its own lifetime on delete or edit). chunk_index -1 with NULL offsets
+# means "position unknown": rows added by repair_chunk_links for stores written before
+# this key, whose position in that document was never stored. It is not a position.
+CHUNKS_TABLE = """
+            CREATE TABLE IF NOT EXISTS {name} (
+                chunk_id TEXT NOT NULL,
+                doc_id TEXT NOT NULL,
+                chunk_index INTEGER NOT NULL,
+                text TEXT NOT NULL,
+                token_count INTEGER,
+                start_offset INTEGER,
+                end_offset INTEGER,
+                PRIMARY KEY (chunk_id, doc_id),
+                FOREIGN KEY(doc_id) REFERENCES documents(doc_id) ON DELETE CASCADE
+            );
+"""
+TASKS_TABLE = """
+            CREATE TABLE IF NOT EXISTS {name} (
+                task_id TEXT PRIMARY KEY,
+                description TEXT NOT NULL,
+                status TEXT DEFAULT 'pending',
+                source_chunk_id TEXT,
+                source_doc_id TEXT,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY(source_chunk_id, source_doc_id)
+                    REFERENCES chunks(chunk_id, doc_id) ON DELETE CASCADE
+            );
+"""
+
+CHUNKS_V1 = 1
+CHUNKS_V1_DESCRIPTION = "chunks keyed by (chunk_id, doc_id)"
+# Migration of a store written before the composite key, run in one transaction by
+# DB.init_db. Every row is copied; nothing is removed.
+CHUNKS_V1_STEPS = [
+    CHUNKS_TABLE.format(name="chunks_new"),
+    """INSERT INTO chunks_new (chunk_id, doc_id, chunk_index, text, token_count, start_offset, end_offset)
+       SELECT chunk_id, doc_id, chunk_index, text, token_count, start_offset, end_offset FROM chunks""",
+    "DROP TABLE chunks",
+    "ALTER TABLE chunks_new RENAME TO chunks",
+    "CREATE INDEX IF NOT EXISTS idx_chunks_doc ON chunks(doc_id)",
+    TASKS_TABLE.format(name="tasks_new"),
+    """INSERT INTO tasks_new (task_id, description, status, source_chunk_id, source_doc_id, created_at)
+       SELECT task_id, description, status, source_chunk_id, source_doc_id, created_at FROM tasks""",
+    "DROP TABLE tasks",
+    "ALTER TABLE tasks_new RENAME TO tasks",
+    "CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status)",
+]
+
+_MAX_VARS = 500  # ids per IN (...) query, well under SQLite's variable limit
+
+
 class DB:
     """SQLite wrapper for metadata storage."""
     
@@ -45,30 +98,9 @@ class DB:
             """,
             "CREATE INDEX IF NOT EXISTS idx_docs_hash ON documents(content_hash);",
             "CREATE INDEX IF NOT EXISTS idx_docs_path ON documents(source_path);",
-            """
-            CREATE TABLE IF NOT EXISTS chunks (
-                chunk_id TEXT PRIMARY KEY,
-                doc_id TEXT NOT NULL,
-                chunk_index INTEGER NOT NULL,
-                text TEXT NOT NULL,
-                token_count INTEGER,
-                start_offset INTEGER,
-                end_offset INTEGER,
-                FOREIGN KEY(doc_id) REFERENCES documents(doc_id) ON DELETE CASCADE
-            );
-            """,
+            CHUNKS_TABLE.format(name="chunks"),
             "CREATE INDEX IF NOT EXISTS idx_chunks_doc ON chunks(doc_id);",
-            """
-            CREATE TABLE IF NOT EXISTS tasks (
-                task_id TEXT PRIMARY KEY,
-                description TEXT NOT NULL,
-                status TEXT DEFAULT 'pending',
-                source_chunk_id TEXT,
-                source_doc_id TEXT,
-                created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-                FOREIGN KEY(source_chunk_id) REFERENCES chunks(chunk_id) ON DELETE CASCADE
-            );
-            """,
+            TASKS_TABLE.format(name="tasks"),
             "CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);",
             # Calendar Events (Temporal Memory)
             """
@@ -139,6 +171,72 @@ class DB:
             conn.commit()
         except sqlite3.Error as e:
             raise StorageError(f"Failed to init DB: {e}")
+        finally:
+            conn.close()
+        self._migrate_chunks_v1()
+
+    @staticmethod
+    def _chunks_key(cur) -> List[str]:
+        cols = cur.execute("PRAGMA table_info(chunks)").fetchall()
+        return [c[1] for c in sorted((c for c in cols if c[5]), key=lambda c: c[5])]
+
+    def _migrate_chunks_v1(self) -> None:
+        """Key chunks by (chunk_id, doc_id) in a store written before that key.
+
+        One transaction (BEGIN IMMEDIATE, so a second process starting at the same
+        time waits, then sees the version row and does nothing). On any error it rolls
+        back completely and the store is as it was; the next start tries again.
+        """
+        conn = sqlite3.connect(self.path, timeout=30, isolation_level=None)
+        try:
+            done = conn.execute(
+                "SELECT 1 FROM schema_migrations WHERE version = ?", (CHUNKS_V1,)
+            ).fetchone()
+            if done:
+                return
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                if not conn.execute(
+                    "SELECT 1 FROM schema_migrations WHERE version = ?", (CHUNKS_V1,)
+                ).fetchone():
+                    if self._chunks_key(conn) != ["chunk_id", "doc_id"]:
+                        for step in CHUNKS_V1_STEPS:
+                            conn.execute(step)
+                    conn.execute(
+                        "INSERT INTO schema_migrations (version, description) VALUES (?, ?)",
+                        (CHUNKS_V1, CHUNKS_V1_DESCRIPTION),
+                    )
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+        except sqlite3.Error as e:
+            raise StorageError(f"Failed to migrate chunks to {CHUNKS_V1_DESCRIPTION}: {e}")
+        finally:
+            conn.close()
+
+    def chunk_owners(self, chunk_ids: List[str]) -> Dict[str, str]:
+        """The document each chunk is cited from: among the stored documents holding the
+        chunk, the one ingested earliest, then the lowest doc_id. Chunks with no row are
+        left out (the caller falls back to the vector hits)."""
+        owners: Dict[str, str] = {}
+        ids = list(dict.fromkeys(chunk_ids))
+        if not ids:
+            return owners
+        conn = self.get_connection()
+        try:
+            for i in range(0, len(ids), _MAX_VARS):
+                part = ids[i:i + _MAX_VARS]
+                rows = conn.execute(
+                    f"""SELECT c.chunk_id, c.doc_id
+                          FROM chunks c JOIN documents d ON d.doc_id = c.doc_id
+                         WHERE c.chunk_id IN ({",".join("?" * len(part))})
+                         ORDER BY c.chunk_id, d.ingestion_time, c.doc_id""",
+                    part,
+                ).fetchall()
+                for chunk_id, doc_id in rows:
+                    owners.setdefault(chunk_id, doc_id)
+            return owners
         finally:
             conn.close()
 
@@ -633,6 +731,7 @@ class DB:
                        c.doc_id AS chunk_doc_id
                 FROM entity_edges e
                 LEFT JOIN chunks c ON e.chunk_hash = c.chunk_id
+                                   AND c.doc_id = e.source_doc_id
                 WHERE e.entity_id IN ({placeholders})
             """
             cur.execute(query, entity_ids)
