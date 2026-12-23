@@ -299,10 +299,12 @@ def test_no_answer_lists_retrieved_context(memory, monkeypatch):
     assert f"Retrieved context (generation skipped): [1] {BUDGET} First. [2] {BUDGET} Second." in out
 
 
-def test_generation_failed_is_reported_like_in_process(memory, monkeypatch):
+def test_generation_failed_prints_the_whole_detail_with_its_ref(memory, monkeypatch):
+    # The server sends a fixed message plus "(ref: <8 hex>)" (T-100); all of it is shown,
+    # so the ref can be matched with the server's log.
     out, _ = _run_via_server(memory, monkeypatch, [(500, {
-        "error": "generation_failed", "detail": "RuntimeError: model crashed"})])
-    assert "Generation failed: model crashed" in out
+        "error": "generation_failed", "detail": "Answer generation failed. (ref: 0123abcd)"})])
+    assert "Generation failed: Answer generation failed. (ref: 0123abcd)" in out
 
 
 @pytest.mark.parametrize("pid", [0, -1])

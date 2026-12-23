@@ -167,6 +167,21 @@ Versions remain `0.x` until signed installers ship as `v1.0.0`.
 
 ### Changed
 
+- HTTP API (`upii serve`): error responses no longer carry exception text, paths or hostnames.
+  Every error `detail` is a fixed message ending "(ref: <8 hex>)", and the exception is written to
+  the local log (`upii.log` in the folder `upii` was started from, and stderr) with
+  `logger.exception` and the same ref. This covers the API error handlers (including 401, 404,
+  405 and 422, whose field list moves to the log), background ingest job errors, ingest
+  `files[].error`, and /health: the sqlite, vector_db, disk, model, ingestion and staging
+  failures, the model-not-found warning and the staging orphaned-events warning (which no longer
+  lists event ids or file paths) now give a fixed message plus ref, the warning no longer lists the
+  Ollama models, and the remote model OK line drops "llm_provider=remote". `path_not_found` and
+  `no_supported_files` no longer echo the path; `job_not_found` and `event_not_found` no longer
+  echo the id; `local_model_unavailable` no longer names the model. The response-model mismatch
+  error keeps its sanitized field locations and gains a ref. Response shapes are unchanged.
+  `upii doctor` keeps its full text. `upii ask`, when it reuses a running server, prints the
+  whole error detail including the ref.
+
 - **Behaviour change.** Rejecting an inbox item purges what it staged (T-018). `upii inbox
   --reject` and `POST /inbox/{id}/reject` clear the staged text and its metadata (calendar title,
   times and attendees, file frontmatter) in `staging.db`, and zero the freed bytes. The event,
