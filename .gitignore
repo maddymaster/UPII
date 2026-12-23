@@ -35,6 +35,8 @@ upii_vectors/
 # Runtime state (written by `upii watch`; not source)
 features.yaml
 sources.yaml
+.upii_audit_key
+.upii_serve.json
 
 # Demo scratch dirs (the scripts clean these up; ignore if one crashes mid-run)
 .repro_demo/
