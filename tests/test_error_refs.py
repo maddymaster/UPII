@@ -400,3 +400,26 @@ def test_upii_doctor_text_is_unchanged(ws, monkeypatch):
     fake.use_gemini, fake.gemini_model = True, "gemini-test"
     monkeypatch.setattr(llm_mod, "LocalLLM", lambda *a, **k: fake)
     assert Doctor().check_model() == "OK (remote: gemini-test, llm_provider=remote)"
+
+
+# -- /health staging check (added to Doctor on main by T-103 after this plan) -------------
+def test_health_staging_unreadable(ws, monkeypatch, caplog, stub_model):
+    open(config.staging_db_path, "wb").close()
+    real_connect = sqlite3.connect
+
+    def bad_connect(target, *a, **kw):
+        if str(target).startswith("file:"):
+            raise sqlite3.OperationalError(SECRET)
+        return real_connect(target, *a, **kw)
+    monkeypatch.setattr(diagnostics.sqlite3, "connect", bad_connect)
+    health(caplog, "staging", "staging database unreadable")
+
+
+def test_health_staging_orphans_hide_ids_and_paths(ws, monkeypatch, caplog, stub_model):
+    from upii.ambient.storage import StagingDB
+    stg = StagingDB()
+    stg.init_db()
+    stg.add_event("created", SENT_PATH)  # an event with no staged content
+    health(caplog, "staging", "orphaned pending events (1); files may be missing staged content",
+           level="WARN", cause=False, log_level=logging.WARNING)
+    assert any(SENT_PATH in r.getMessage() for r in caplog.records)  # in the log only

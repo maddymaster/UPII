@@ -246,14 +246,22 @@ class Doctor:
             conn.close()
         except sqlite3.OperationalError as e:
             # May be corrupt or incompatible format.
-            return f"FAIL: staging database unreadable ({path}): {e}"
+            return self._failed("staging", "FAIL", f"FAIL: staging database unreadable ({path}): {e}",
+                                "staging database unreadable")
 
         if not orphans:
             return "OK"
 
         ids = ", ".join(o[0] for o in orphans)
         paths_list = ", ".join(o[1] for o in orphans)
-        return (
+        full = (
             f"WARN: orphaned pending events ({len(orphans)}): "
             f"{ids}; files may be missing staged content [{paths_list}]"
         )
+        if not self.redact:
+            return full
+        # No exception here: the event ids and file paths go to the log, not the reply.
+        ref = secrets.token_hex(4)
+        logger.warning("Health check staging: %s (ref: %s)", full, ref)
+        return (f"WARN: orphaned pending events ({len(orphans)}); files may be missing "
+                f"staged content (ref: {ref})")
