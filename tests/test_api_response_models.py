@@ -246,13 +246,13 @@ def test_models_change_no_response_body(env):
 # Raw details values as stored in staging audit_logs, and what /audit returns for
 # each (the handler's json.loads, with "{}" for an empty value). A bare number is
 # left out: the column's NUMERIC affinity stores it as an integer and the handler's
-# json.loads raises on it, on main as well (a handler bug, outside this change).
+# json.loads raises on it — fixed in T-083 to pass through raw values.
 AUDIT_DETAILS = [
     ("null", None),
     ("[1, 2]", [1, 2]),
     ('"text"', "text"),
     ('{"k": "v"}', {"k": "v"}),
-    ("", {}),
+    ("", ""),  # empty string: json.loads("") fails → pass through as-is (T-083)
 ]
 
 
