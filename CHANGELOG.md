@@ -22,6 +22,15 @@ Versions remain `0.x` until signed installers ship as `v1.0.0`.
   table; the pre-flight slice stays on dev and is labelled "not reported". New `tune.py` chooses
   the upii threshold on dev with retrieval only (no answerer, judge or paid call): evidence-hit rate
   and memory tokens per candidate and budget, the highest threshold within one percentage point of
+
+### Fixed
+
+- **T-083: error responses on API routes.** Every endpoint now declares its non-200/422 statuses
+  via FastAPI's ``responses`` parameter (400, 401, 404, 405, 409, 503), and the openapi.json
+  spec is regenerated from ``app.openapi()`` rather than edited by hand. The bare-number audit bug
+  — SQLite NUMERIC affinity returning a raw ``int`` or ``bool`` instead of a JSON string — is fixed:
+  ``/audit`` no longer crashes with 500 when ``details`` holds a bare value; it passes it through
+  as-is and the client sees what was stored.
   "no threshold" at the 4,000-token budget, and a tuning log. `run.py` and `tune.py` refuse to
   start when `src/` or `bench/memory/` has uncommitted or untracked changes. METHOD.md describes
   the context budgets, the Mem0 cell at cutoff 30, latency, result tables, the pre-flight slice,

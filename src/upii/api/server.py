@@ -119,6 +119,9 @@ VALIDATION_422 = {422: {"model": ErrorBody,
                         "description": "The request failed validation (or, on /ingest, "
                                        "no supported files were found)"}}
 
+# Generic error declaration using the same ErrorBody for all non-200/422 codes.
+_ERROR_BODY = {"model": ErrorBody, "description": ""}
+
 
 class Check(_Response):
     status: str = Field(..., description="OK, READY, WARN or FAIL")
@@ -762,7 +765,8 @@ def create_app(allowed_hosts: Optional[List[str]] = None, instance: Optional[str
                                    "files": len((update.get("result") or {}).get("files", []))})
 
     # -- endpoints --------------------------------------------------------
-    @app.get("/health", dependencies=auth, response_model=HealthResponse, response_model_exclude_unset=True)
+    @app.get("/health", dependencies=auth, response_model=HealthResponse, response_model_exclude_unset=True,
+             responses={401: _ERROR_BODY, 405: _ERROR_BODY})
     def health():
         from upii.analysis.diagnostics import Doctor
 
@@ -789,6 +793,7 @@ def create_app(allowed_hosts: Optional[List[str]] = None, instance: Optional[str
               response_model_exclude_unset=True,
               responses={202: {"model": IngestAccepted,
                                "description": "background=true: the job was started"},
+                         400: _ERROR_BODY, 401: _ERROR_BODY, 405: _ERROR_BODY,
                          **VALIDATION_422})
     def ingest(req: IngestRequest, request: Request):
         _note(request, query=req.path)
@@ -811,7 +816,7 @@ def create_app(allowed_hosts: Optional[List[str]] = None, instance: Optional[str
         _note(request, query=req.path, results=len(body["files"]))
         return body
 
-    @app.get("/ingest/jobs/{job_id}", dependencies=auth, response_model=IngestJob, response_model_exclude_unset=True, responses=VALIDATION_422)
+    @app.get("/ingest/jobs/{job_id}", dependencies=auth, response_model=IngestJob, response_model_exclude_unset=True, responses={401: _ERROR_BODY, 404: _ERROR_BODY, 405: _ERROR_BODY, **VALIDATION_422})
     def ingest_job(job_id: str):
         with jobs_lock:
             job = jobs.get(job_id)
@@ -819,7 +824,7 @@ def create_app(allowed_hosts: Optional[List[str]] = None, instance: Optional[str
                 raise APIError(404, "job_not_found", "No such ingest job (jobs are kept in memory until restart).")
             return json.loads(json.dumps(job))
 
-    @app.get("/inbox", dependencies=auth, response_model=InboxResponse, response_model_exclude_unset=True)
+    @app.get("/inbox", dependencies=auth, response_model=InboxResponse, response_model_exclude_unset=True, responses={401: _ERROR_BODY, 405: _ERROR_BODY})
     def inbox(request: Request):
         from upii.ambient.inbox import list_pending
 
@@ -840,7 +845,7 @@ def create_app(allowed_hosts: Optional[List[str]] = None, instance: Optional[str
         return stg, target
 
     @app.post("/inbox/{event_id}/approve", dependencies=auth, response_model=ApproveResponse,
-              response_model_exclude_unset=True, responses=VALIDATION_422)
+              response_model_exclude_unset=True, responses={401: _ERROR_BODY, 404: _ERROR_BODY, 409: _ERROR_BODY, 405: _ERROR_BODY, **VALIDATION_422})
     def inbox_approve(event_id: str, request: Request):
         from upii.ambient import inbox as ops
 
@@ -859,7 +864,7 @@ def create_app(allowed_hosts: Optional[List[str]] = None, instance: Optional[str
         }
 
     @app.post("/inbox/{event_id}/reject", dependencies=auth, response_model=RejectResponse,
-              response_model_exclude_unset=True, responses=VALIDATION_422)
+              response_model_exclude_unset=True, responses={401: _ERROR_BODY, 404: _ERROR_BODY, 409: _ERROR_BODY, 405: _ERROR_BODY, **VALIDATION_422})
     def inbox_reject(event_id: str, request: Request):
         from upii.ambient import inbox as ops
 
@@ -870,7 +875,7 @@ def create_app(allowed_hosts: Optional[List[str]] = None, instance: Optional[str
                            "This capture is already in long-term memory; rejecting it would not remove it.")
         return {"id": event_id, "outcome": res.outcome, "path": target["file_path"]}
 
-    @app.post("/search", dependencies=auth, response_model=SearchResponse, response_model_exclude_unset=True, responses=VALIDATION_422)
+    @app.post("/search", dependencies=auth, response_model=SearchResponse, response_model_exclude_unset=True, responses={401: _ERROR_BODY, 405: _ERROR_BODY, **VALIDATION_422})
     def search(req: SearchRequest, request: Request):
         results = retrieve(req.query, req.limit)
         docs = document_index(results)
@@ -889,7 +894,7 @@ def create_app(allowed_hosts: Optional[List[str]] = None, instance: Optional[str
         _note(request, query=req.query, results=len(out))
         return {"weights": config.fusion_weights(), "results": out}
 
-    @app.post("/ask", dependencies=auth, response_model=AskResponse, response_model_exclude_unset=True, responses=VALIDATION_422)
+    @app.post("/ask", dependencies=auth, response_model=AskResponse, response_model_exclude_unset=True, responses={401: _ERROR_BODY, 503: _ERROR_BODY, 405: _ERROR_BODY, **VALIDATION_422})
     def ask(req: AskRequest, request: Request):
         _note(request, query=req.question)
         llm = None
@@ -955,7 +960,7 @@ def create_app(allowed_hosts: Optional[List[str]] = None, instance: Optional[str
         return {"answer": answer.text, "found": answer.found, "model": llm.model_info(), "sources": cited,
                 "usage": usage}
 
-    @app.get("/sources", dependencies=auth, response_model=SourcesResponse, response_model_exclude_unset=True)
+    @app.get("/sources", dependencies=auth, response_model=SourcesResponse, response_model_exclude_unset=True, responses={401: _ERROR_BODY, 405: _ERROR_BODY})
     def sources(request: Request):
         from upii.storage.db import DB
 
@@ -976,14 +981,19 @@ def create_app(allowed_hosts: Optional[List[str]] = None, instance: Optional[str
         _note(request, results=len(documents))
         return {"documents": documents}
 
-    @app.get("/audit", dependencies=auth, response_model=AuditResponse, response_model_exclude_unset=True, responses=VALIDATION_422)
+    @app.get("/audit", dependencies=auth, response_model=AuditResponse, response_model_exclude_unset=True, responses={401: _ERROR_BODY, 405: _ERROR_BODY, **VALIDATION_422})
     def audit(request: Request, limit: int = Query(50, ge=1, le=500), offset: int = Query(0, ge=0)):
         entries = []
         for row in staging().get_audit_logs(limit=limit, offset=offset):
-            try:
-                details = json.loads(row.get("details") or "{}")
-            except ValueError:
-                details = {}
+            raw = row.get("details")
+            if isinstance(raw, (str, bytes)):
+                try:
+                    details = json.loads(raw)
+                except (ValueError, TypeError):
+                    details = raw
+            else:
+                # SQLite NUMERIC affinity may return int/float/bool/null directly; pass through as-is.
+                details = raw if raw is not None else {}
             entries.append({"id": row["audit_id"], "timestamp": row["timestamp"],
                             "source": row["source_name"], "action": row["action"], "details": details})
         _note(request, results=len(entries))
