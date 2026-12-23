@@ -15,6 +15,11 @@ Markdown file with:
 If any configuration, cell, category, judge or figure is missing, nothing is written:
 the missing items are listed and the exit code is 2. A table with a gap is not a table.
 
+LoCoMo tables are written for one side of the pre-registered split: every run must be a
+test run (conversations 3-9), or every run a dev run (0-2), or every run part of one
+pre-flight slice. The table says which. The tuned upii row is refused in a dev table: its
+threshold was chosen on the dev conversations, so it is reported on test only.
+
     python bench/memory/tables.py --benchmark locomo --out bench/memory/results/tables-locomo.md \\
         bench/memory/results/locomo-full bench/memory/results/locomo-none ...
     python bench/memory/tables.py --benchmark locomo --out tables.md --from bench/memory/results/preflight
@@ -32,6 +37,10 @@ import sys
 CONFIG_ORDER = ["full_history", "no_context", "vector", "mem0_oss",
                 "upii: no threshold", "upii: shipped (0.20)", "upii: tuned"]
 CATEGORY_KEY = {"locomo": "by_category", "longmemeval": "by_question_type"}
+TUNED = "upii: tuned"
+SPLIT_TITLES = {"test": "test conversations (3-9)",
+                "dev": "dev conversations (0-2): development set, not a test result",
+                "pre-flight": "pre-flight slice on dev conversations: a cost check, not reported"}
 
 
 def expected_cells(budgets, headline, mem0_cutoff) -> dict[str, list[str]]:
@@ -71,8 +80,30 @@ def _raw_cells(run_dir: str, cell: str) -> list[dict] | None:
     return out or None
 
 
+def run_split(benchmark: str, runs: dict, missing: list[str]) -> str | None:
+    """The one split every run belongs to (LoCoMo), or None (LongMemEval)."""
+    if benchmark != "locomo":
+        return None
+    splits = {}
+    for conf, (d, s) in runs.items():
+        sp = s.get("split")
+        if sp not in SPLIT_TITLES:
+            missing.append(f"{d}: no dev/test split recorded (a run from before the "
+                           "pre-registration, or a run over both sides)")
+        splits.setdefault(sp, []).append(conf)
+    if len(splits) > 1:
+        missing.append("runs come from different sides of the split: "
+                       + "; ".join(f"{sp}: {', '.join(c)}" for sp, c in sorted(splits.items(), key=str)))
+        return None
+    split = next(iter(splits), None)
+    if split == "dev" and TUNED in runs:
+        missing.append(f"{TUNED}: the tuned row is reported on test conversations only "
+                       "(its threshold was chosen on dev)")
+    return split
+
+
 def collect(benchmark: str, run_dirs: list[str], judge_model: str, resamples: int, seed: int):
-    """(rows, categories, missing): one row per configuration and cell."""
+    """(rows, categories, missing, split): one row per configuration and cell."""
     missing: list[str] = []
     runs: dict[str, tuple[str, dict]] = {}
     for d in run_dirs:
@@ -89,6 +120,7 @@ def collect(benchmark: str, run_dirs: list[str], judge_model: str, resamples: in
             missing.append(f"{conf}: two runs given ({runs[conf][0]} and {d}); give one")
             continue
         runs[conf] = (d, s)
+    split = run_split(benchmark, runs, missing)
 
     budgets = {tuple(s.get("budgets") or ()) for _, s in runs.values()}
     headlines = {s.get("headline_budget") for _, s in runs.values()}
@@ -151,7 +183,7 @@ def collect(benchmark: str, run_dirs: list[str], judge_model: str, resamples: in
             rows.append(row)
     if not categories:
         missing.append("no scored categories in any run")
-    return rows, categories, missing
+    return rows, categories, missing, split
 
 
 def _f(v) -> str:
@@ -159,10 +191,13 @@ def _f(v) -> str:
 
 
 def render(benchmark: str, rows: list[dict], categories: list[str], out_path: str,
-           judge_model: str, resamples: int, seed: int) -> str:
+           judge_model: str, resamples: int, seed: int, split: str | None = None) -> str:
     base = os.path.dirname(os.path.abspath(out_path))
     locomo = benchmark == "locomo"
-    lines = [f"# Memory benchmark tables: {benchmark}", "",
+    lines = [f"# Memory benchmark tables: {benchmark}", ""]
+    if split:
+        lines += [f"Split: {SPLIT_TITLES[split]}.", ""]
+    lines += [
              "Accuracy in %. Interval: bootstrap 95% over questions "
              f"({resamples} resamples, seed {seed}), harness judge. Tokens: prompt tokens per "
              "answer as the answering model reported them. Retrieval: milliseconds per question, "
@@ -207,15 +242,15 @@ def main(argv=None) -> int:
         run_dirs += sorted(os.path.dirname(p) for p in glob.glob(os.path.join(args.from_dir, "*", "summary.json")))
     if not run_dirs:
         ap.error("give run folders, or --from a folder that holds them")
-    rows, categories, missing = collect(args.benchmark, run_dirs, args.paper_judge_model,
-                                        args.bootstrap, args.seed)
+    rows, categories, missing, split = collect(args.benchmark, run_dirs, args.paper_judge_model,
+                                               args.bootstrap, args.seed)
     if missing:
         print("refusing to write the tables; missing:", file=sys.stderr)
         for m in missing:
             print(f"  - {m}", file=sys.stderr)
         return 2
     text = render(args.benchmark, rows, categories, args.out, args.paper_judge_model,
-                  args.bootstrap, args.seed)
+                  args.bootstrap, args.seed, split)
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
     with open(args.out, "w", encoding="utf-8") as f:
         f.write(text)
