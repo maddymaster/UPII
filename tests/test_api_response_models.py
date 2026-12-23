@@ -488,3 +488,74 @@ def test_weights_extra_key_not_in_body_or_log(env, caplog):
     logged = "\n".join(r.getMessage() for r in caplog.records)
     assert SECRETVALUE not in logged
     assert any(r.name == "upii.api" and expected_loc in r.getMessage() for r in caplog.records)
+
+
+# --- Items 2+3+4: _response_location edge-case tests (T-095) --------------------
+
+from pydantic import BaseModel  # noqa: E402
+from typing import Any  # noqa: E402
+
+
+class DictModel(BaseModel):
+    """A model with a plain dict field for testing int-key locations."""
+    weights: dict[str, float] = {}
+
+
+class DictAnyModel(BaseModel):
+    """A model with an Any field — open data path (unresolvable)."""
+    extra: Any = None
+
+
+def test_int_dict_key_becomes_key_placeholder():
+    """Item 2+4: an integer that is a dict key (not list index) must become <key>.
+
+    Current bug: _response_location appends str(int_key) before <key>, leaking '42'.
+    """
+    from upii.api.server import _response_location
+    loc = ("response", "weights", 42)
+    result = _response_location(loc, DictModel)
+    assert "<key>" in result, f"expected <key> for dict int-key, got: {result}"
+    assert "42" not in result, f"int key leaked as '42': {result}"
+
+
+def test_deep_response_key_is_sanitized():
+    """Item 3+4: the string 'response' must be kept only at index 0 (the pydantic root).
+
+    Current bug: any 'response' anywhere in the path is kept, even deep inside a dict.
+    """
+    from upii.api.server import _response_location
+    loc = ("response", "extra", "response", "nested")
+    result = _response_location(loc, DictAnyModel)
+    response_indices = [i for i, p in enumerate(result) if p == "response"]
+    assert len(response_indices) == 1 and response_indices[0] == 0, \
+        f"deep 'response' kept at index {response_indices}: {result}"
+
+
+def test_response_location_failure_does_not_leak(env, caplog):
+    """Item 1+4: if _response_location raises inside the handler, log must have no values.
+
+    Current behavior: the exception text (which may contain request/response data) can leak.
+    Fix: wrap in try/except; on failure, log a fixed message and return a safe default.
+    """
+    import logging
+
+    tmp, monkeypatch = env
+    _setup(tmp, monkeypatch)
+    _break_scores(monkeypatch)  # triggers ResponseValidationError → _response_mismatch
+
+    def bad_location(loc, model):  # noqa: U0
+        raise RuntimeError("corrupted location")
+
+    with patch("upii.api.server._response_location", bad_location):
+        app = create_app()
+        caplog.set_level(logging.DEBUG)
+        resp = TestClient(app, base_url=BASE_URL).post("/search", json={"query": "alpha"})
+        assert resp.status_code == 500
+
+    body = resp.json()
+    server.ErrorBody.model_validate(body)
+    # Body shape must stay a generic 500 (no request/response values leaked)
+    assert body["error"] == "internal_error"
+    logged = "\n".join(r.getMessage() for r in caplog.records)
+    assert SECRET not in logged and SECRETVALUE not in logged
+

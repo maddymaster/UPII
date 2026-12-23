@@ -491,9 +491,11 @@ def _response_location(loc, response_model):
             part = loc[idx]
 
             if isinstance(part, int):
-                out.append(str(part))
-                # If current type is a list/tuple, descend into item type
+                # Only treat int as a list index when origin is list/tuple.
+                # Otherwise it's an integer dict key → <key>.
                 if origin in (list, tuple) or (hasattr(origin, '__origin__') and origin.__name__ in ('List', 'Tuple')):
+                    out.append(str(part))
+                    # If current type is a list/tuple, descend into item type
                     if args:
                         model_tp = unwrap(args[0])
                         origin = typing.get_origin(model_tp)
@@ -505,8 +507,8 @@ def _response_location(loc, response_model):
 
             # String part — could be a model field or a dict key
             if isinstance(part, str):
-                # Check if this is the "response" root (always keep it)
-                if part == "response":
+                # Check if this is the "response" root (keep only at index 0)
+                if part == "response" and idx == 0:
                     out.append(part)
                     idx += 1
                     continue
@@ -701,7 +703,12 @@ def create_app(allowed_hosts: Optional[List[str]] = None, instance: Optional[str
         route = request.scope.get("route")
         response_model = getattr(route, "response_model", None) if route else None
         for e in exc.errors():
-            parts = _response_location(e.get("loc", ()), response_model or _Response)
+            try:
+                parts = _response_location(e.get("loc", ()), response_model or _Response)
+            except Exception:
+                # _response_location can raise on exotic types; never leak request/response data.
+                parts = ["<location>"]
+                logger.exception("_response_location failed for loc %s", e.get("loc", ()))
             joined = ".".join(parts)
             if joined not in locs:
                 locs.append(joined)
