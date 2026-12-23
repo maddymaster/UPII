@@ -21,17 +21,7 @@ Versions remain `0.x` until signed installers ship as `v1.0.0`.
   and tables say which. The tuned upii row runs on test only, and `tables.py` refuses it in a dev
   table; the pre-flight slice stays on dev and is labelled "not reported". New `tune.py` chooses
   the upii threshold on dev with retrieval only (no answerer, judge or paid call): evidence-hit rate
-  and memory tokens per candidate and budget, the highest threshold within one percentage point of
-
-### Fixed
-
-- **T-083: error responses on API routes.** Every endpoint now declares its non-200/422 statuses
-  via FastAPI's ``responses`` parameter (400, 401, 404, 405, 409, 503), and the openapi.json
-  spec is regenerated from ``app.openapi()`` rather than edited by hand. The bare-number audit bug
-  — SQLite NUMERIC affinity returning a raw ``int`` or ``bool`` instead of a JSON string — is fixed:
-  ``/audit`` no longer crashes with 500 when ``details`` holds a bare value; it passes it through
-  as-is and the client sees what was stored.
-  "no threshold" at the 4,000-token budget, and a tuning log. `run.py` and `tune.py` refuse to
+  and memory tokens per candidate and budget, the highest threshold within one percentage point of "no threshold" at the 4,000-token budget, and a tuning log. `run.py` and `tune.py` refuse to
   start when `src/` or `bench/memory/` has uncommitted or untracked changes. METHOD.md describes
   the context budgets, the Mem0 cell at cutoff 30, latency, result tables, the pre-flight slice,
   the split, the tuning protocol, self-judging and contamination.
@@ -263,6 +253,8 @@ Versions remain `0.x` until signed installers ship as `v1.0.0`.
   They must never be used as evidence. (T-004)
 
 ### Fixed
+
+- **Error responses on all API routes (T-083).** Every endpoint now declares its non-200/422 statuses via FastAPI's ``responses`` parameter (400, 401, 404, 405, 409, 503), and the openapi.json spec is regenerated from ``app.openapi()`` rather than edited by hand. The bare-number audit bug — SQLite NUMERIC affinity returning a raw ``int`` or ``bool`` instead of a JSON string — is fixed: ``/audit`` no longer crashes with 500 when ``details`` holds a bare value; it passes it through as-is. Empty string and invalid JSON text stored as details remain unchanged (returned as ``{}``).
 
 - Shared chunks: one row per document (T-102). Two documents that contain the same chunk text get the same chunk id, and SQLite kept a single row for it, owned by the document ingested last. Deleting or editing that document removed text the other document still contained, and left SQLite and the vector store disagreeing. Chunk rows are now keyed by (chunk_id, doc_id), so each document keeps its own row and position, and a delete or edit removes only that document's rows. Also:
   - The document cited for a shared chunk no longer depends on vector row order: it is the earliest ingested document that holds the chunk, then the lowest doc_id. For a chunk with no SQLite row (a store not yet repaired), it is the lowest doc_id among the vector hits.
