@@ -16,6 +16,16 @@ Versions remain `0.x` until signed installers ship as `v1.0.0`.
 
 ### Added
 
+- `bench/memory`: the pre-registered dev/test split and threshold tuning. LoCoMo conversations 0-2
+  are dev and 3-9 are test; a run covers one side only (test by default), and its summary, report
+  and tables say which. The tuned upii row runs on test only, and `tables.py` refuses it in a dev
+  table; the pre-flight slice stays on dev and is labelled "not reported". New `tune.py` chooses
+  the upii threshold on dev with retrieval only (no answerer, judge or paid call): evidence-hit rate
+  and memory tokens per candidate and budget, the highest threshold within one percentage point of
+  "no threshold" at the 4,000-token budget, and a tuning log. `run.py` and `tune.py` refuse to
+  start when `src/` or `bench/memory/` has uncommitted or untracked changes. METHOD.md describes
+  the context budgets, the Mem0 cell at cutoff 30, latency, result tables, the pre-flight slice,
+  the split, the tuning protocol, self-judging and contamination.
 - `bench/memory`: Mem0 extraction on OpenAI `gpt-4o-mini` (`--mem0-llm-url openai`), the model
   the Mem0 paper used, with the Mem0 paper's temperature 0 and mem0ai's defaults where the paper is
   silent. The full Mem0 configuration and the source of each setting are recorded in the run
@@ -151,6 +161,9 @@ Versions remain `0.x` until signed installers ship as `v1.0.0`.
   The CLI exits with code 1 when any check FAILs, 0 otherwise.
 - `scripts/release/smoke_install_check.sh <wheel>` — smoke-test a wheel on a fresh
   install in an empty directory with HF_HUB_OFFLINE=1; exits non-zero if doctor fails.
+- `upii doctor` staging integrity check (T-103): flags pending non-delete inbox events
+  that have no matching `staging_docs` row as orphaned, returns a remediation hint;
+  preserves T-043 — no sentence_transformers, huggingface_hub or torch imported.
 
 ### Changed
 
