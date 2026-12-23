@@ -23,6 +23,7 @@ Errors always have the shape ``{"error": "<code>", "detail": "<message>"}``.
 """
 import hashlib
 import hmac
+import ipaddress
 import json
 import logging
 import os
@@ -319,8 +320,109 @@ def _env_list(name: str) -> List[str]:
     return [v.strip() for v in os.environ.get(name, "").split(",") if v.strip()]
 
 
-def _sha256(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+def is_loopback_host(name: str) -> bool:
+    """True for ``localhost`` and loopback IP literals (127.0.0.0/8, ::1), with or
+    without brackets or a trailing dot. ``0.0.0.0``, ``::`` and every other name are not."""
+    host = (name or "").strip().strip("[]").rstrip(".").lower()
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def env_allowed_hosts() -> List[str]:
+    return _env_list("UPII_ALLOWED_HOSTS")
+
+
+def _shown_model(request: Request, info: Dict[str, str]) -> Dict[str, str]:
+    """The /ask ``model`` object as this caller may see it: the Ollama host in
+    ``remote(<url>)`` only for a loopback caller. The caller is the TCP peer, never the
+    Host header, which the client sets."""
+    location = str(info.get("location", ""))
+    client = request.client
+    if location.startswith("remote(") and not (client and is_loopback_host(client.host)):
+        return dict(info, location="remote")
+    return info
+
+
+WATCHER_SOURCE = "filesystem"
+WATCHER_ERROR_TEXT = "Watcher scan failed."
+_WATCHER_ERROR_RE = re.compile(r"^Watcher scan failed\. \(ref: [0-9a-f]{8}\)$")
+
+
+# -- audit query HMAC -----------------------------------------------------------
+# The audit trail records which question or path a call carried as an HMAC-SHA256
+# keyed per install, so short or guessable questions cannot be confirmed by hashing
+# guesses. The key is 32 random bytes beside .upii_serve.json in the memory folder,
+# created on first use with mode 0600. Rows written before keep their plain
+# query_sha256: they are not rewritten.
+AUDIT_KEY_FILE = ".upii_audit_key"
+_AUDIT_KEY_BYTES = 32
+
+
+class _AuditKey:
+    """The memory folder is the working directory at the first hashed request, and the
+    path is fixed from then on. `upii serve` changes into the folder (use_data_dir)
+    before create_app, so this is where it writes .upii_serve.json; resolving it late
+    also follows callers that build the app first and change folder afterwards."""
+
+    def __init__(self, folder: Optional[str] = None):
+        self.path = os.path.join(folder, AUDIT_KEY_FILE) if folder else None
+        self._key: Optional[bytes] = None
+        self._lock = threading.Lock()
+        self._warned = False
+
+    def get(self) -> Optional[bytes]:
+        if self._key is not None:
+            return self._key
+        with self._lock:
+            if self._key is None:
+                if self.path is None:
+                    self.path = os.path.join(os.getcwd(), AUDIT_KEY_FILE)
+                self._key = self._load_or_create()
+                if self._key is None and not self._warned:
+                    self._warned = True
+                    logger.warning("Audit key unavailable; audit rows carry no query hash")
+            return self._key
+
+    def _load_or_create(self) -> Optional[bytes]:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+        try:
+            fd = os.open(self.path, flags, 0o600)
+        except FileExistsError:
+            return self._read()
+        except OSError:
+            return None
+        key = secrets.token_bytes(_AUDIT_KEY_BYTES)
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(key)
+                fh.flush()
+                os.fsync(fh.fileno())
+        except OSError:
+            try:
+                os.unlink(self.path)
+            except OSError:
+                pass
+            return None
+        return key
+
+    def _read(self) -> Optional[bytes]:
+        # Another process may be writing it this moment: wait briefly for all 32 bytes.
+        for _ in range(20):
+            try:
+                with open(self.path, "rb") as fh:
+                    key = fh.read(_AUDIT_KEY_BYTES + 1)
+            except OSError:
+                return None
+            if len(key) == _AUDIT_KEY_BYTES:
+                return key
+            if len(key) > _AUDIT_KEY_BYTES:
+                return None
+            threading.Event().wait(0.05)
+        return None
 
 
 def _host_only(host_header: str) -> str:
@@ -465,7 +567,10 @@ def _note(request: Request, query: Optional[str] = None, results: Optional[int] 
     """Attach audit fields to this request; the audit middleware writes them."""
     audit = {}
     if query is not None:
-        audit["query_sha256"] = _sha256(query)
+        holder = getattr(request.app.state, "audit_key", None)
+        key = holder.get() if holder is not None else None
+        if key is not None:  # no key: no hash at all, never an unsalted one
+            audit["query_hmac_sha256"] = hmac.new(key, query.encode("utf-8"), hashlib.sha256).hexdigest()
     if results is not None:
         audit["results"] = results
     audit.update(extra)
@@ -505,6 +610,14 @@ def create_app(allowed_hosts: Optional[List[str]] = None, instance: Optional[str
     api_key = os.environ.get("UPII_API_KEY") or None
     origins = _env_list("UPII_ALLOWED_ORIGINS")
     hosts = set(LOOPBACK_HOSTS + (allowed_hosts or []) + _env_list("UPII_ALLOWED_HOSTS"))
+    exposed = sorted(h for h in hosts if not is_loopback_host(h))
+    if exposed and api_key is None:
+        # A client can send any Host header, so allowing other names without a key
+        # would let anyone who reaches the server read the memory.
+        raise RuntimeError(
+            f"Refusing to serve {', '.join(exposed)} without UPII_API_KEY "
+            "(set by allowed_hosts or UPII_ALLOWED_HOSTS)."
+        )
 
     @asynccontextmanager
     async def lifespan(_app):
@@ -521,6 +634,7 @@ def create_app(allowed_hosts: Optional[List[str]] = None, instance: Optional[str
         yield
 
     app = FastAPI(title="UPII local API", version=__version__, lifespan=lifespan)
+    app.state.audit_key = _AuditKey()
 
     write_lock = threading.Lock()  # one writer at a time into SQLite + LanceDB
     jobs: Dict[str, Dict] = {}
@@ -952,7 +1066,7 @@ def create_app(allowed_hosts: Optional[List[str]] = None, instance: Optional[str
         if usage is not None:
             # Counts, latency and model name only; the question stays hashed, no text is logged.
             _note(request, query=req.question, results=len(sources), usage=usage)
-        return {"answer": answer.text, "found": answer.found, "model": llm.model_info(), "sources": cited,
+        return {"answer": answer.text, "found": answer.found, "model": _shown_model(request, llm.model_info()), "sources": cited,
                 "usage": usage}
 
     @app.get("/sources", dependencies=auth, response_model=SourcesResponse, response_model_exclude_unset=True)
@@ -984,6 +1098,12 @@ def create_app(allowed_hosts: Optional[List[str]] = None, instance: Optional[str
                 details = json.loads(row.get("details") or "{}")
             except ValueError:
                 details = {}
+            if (row["source_name"] == WATCHER_SOURCE and row["action"] == "error"
+                    and isinstance(details, dict)
+                    and not _WATCHER_ERROR_RE.match(str(details.get("error", "")))):
+                # Rows written before watcher errors were made fixed text hold the
+                # exception text; it stays in the local store, not in responses.
+                details = dict(details, error=WATCHER_ERROR_TEXT)
             entries.append({"id": row["audit_id"], "timestamp": row["timestamp"],
                             "source": row["source_name"], "action": row["action"], "details": details})
         _note(request, results=len(entries))
