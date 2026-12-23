@@ -27,6 +27,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import threading
 import uuid
 from contextlib import asynccontextmanager
@@ -50,13 +51,31 @@ LOOPBACK_HOSTS = ["127.0.0.1", "localhost", "::1", "[::1]"]
 _STATUS_RE = re.compile(r"^\s*(READY|OK|WARN|FAIL)\b[:\s]*(.*)$", re.DOTALL)
 _HTTP_ERROR_CODES = {400: "bad_request", 401: "unauthorized", 403: "forbidden",
                      404: "not_found", 405: "method_not_allowed", 409: "conflict"}
+_HTTP_ERROR_MESSAGES = {400: "Bad request.", 401: "Unauthorized.", 403: "Forbidden.",
+                        404: "Not found.", 405: "Method not allowed.", 409: "Conflict."}
+
+
+def error_ref() -> str:
+    """A short id that ties an error response to its log line: 8 hex characters."""
+    return secrets.token_hex(4)
+
+
+def with_ref(message: str, ref: str) -> str:
+    return f"{message} (ref: {ref})"
 
 
 class APIError(Exception):
-    """Raised by handlers; rendered as ``{"error": code, "detail": detail}``."""
+    """Raised by handlers; rendered as ``{"error": code, "detail": detail}``.
 
-    def __init__(self, status_code: int, error: str, detail: str):
-        self.status_code, self.error, self.detail = status_code, error, detail
+    ``message`` must be fixed text: never exception text, a path or a hostname. The
+    detail is the message plus "(ref: <8 hex>)"; the handler logs the exception (and,
+    when raised ``from`` another exception, its cause) with the same ref.
+    """
+
+    def __init__(self, status_code: int, error: str, message: str):
+        self.status_code, self.error = status_code, error
+        self.ref = error_ref()
+        self.detail = with_ref(message, self.ref)
 
 
 # -- request bodies -----------------------------------------------------------
@@ -527,20 +546,37 @@ def create_app(allowed_hosts: Optional[List[str]] = None, instance: Optional[str
     def error(status_code: int, code: str, detail: str) -> JSONResponse:
         return JSONResponse(status_code=status_code, content={"error": code, "detail": detail})
 
+    # Every error body is a fixed message plus "(ref: <8 hex>)"; the exception itself, with
+    # its text, goes to the local log only (logger.exception, same ref).
+    def _where(request: Request) -> str:
+        route = request.scope.get("route")
+        return f"{request.method} {getattr(route, 'path', None) or 'unmatched'}"
+
     @app.exception_handler(APIError)
     async def _api_error(request: Request, exc: APIError):
+        logger.exception("API error %s %s on %s (ref: %s)", exc.status_code, exc.error,
+                         _where(request), exc.ref, exc_info=exc)
         return error(exc.status_code, exc.error, exc.detail)
 
     @app.exception_handler(StarletteHTTPException)
     async def _http_error(request: Request, exc: StarletteHTTPException):
-        return error(exc.status_code, _HTTP_ERROR_CODES.get(exc.status_code, "http_error"), str(exc.detail))
+        ref = error_ref()
+        code = _HTTP_ERROR_CODES.get(exc.status_code, "http_error")
+        logger.exception("HTTP error %s %s on %s (ref: %s)", exc.status_code, code,
+                         _where(request), ref, exc_info=exc)
+        return error(exc.status_code, code,
+                     with_ref(_HTTP_ERROR_MESSAGES.get(exc.status_code, "HTTP error."), ref))
 
     @app.exception_handler(RequestValidationError)
     async def _validation_error(request: Request, exc: RequestValidationError):
-        # Location + message only: echoing the input could put a question in a log.
+        # Location + message only, and only in the log: echoing the input could put a
+        # question there.
+        ref = error_ref()
         msgs = ["{}: {}".format(".".join(str(p) for p in e.get("loc", ())), e.get("msg", "invalid"))
                 for e in exc.errors()]
-        return error(422, "validation_error", "; ".join(msgs))
+        logger.exception("Request validation failed on %s at: %s (ref: %s)", _where(request),
+                         "; ".join(msgs), ref, exc_info=exc)
+        return error(422, "validation_error", with_ref("The request failed validation.", ref))
 
     @app.exception_handler(ResponseValidationError)
     async def _response_mismatch(request: Request, exc: ResponseValidationError):
@@ -556,13 +592,19 @@ def create_app(allowed_hosts: Optional[List[str]] = None, instance: Optional[str
             if joined not in locs:
                 locs.append(joined)
         shown = "; ".join(locs[:20]) + ("; ..." if len(locs) > 20 else "")
-        logger.error("Response did not match its model on %s %s at: %s", request.method,
-                     getattr(route, "path", None) or "unmatched", shown)
-        return error(500, "internal_error", f"Response did not match its declared model at: {shown}")
+        # logger.error, not logger.exception, on this path only (T-100 decision): the
+        # traceback would carry the failing values into the log.
+        ref = error_ref()
+        logger.error("Response did not match its model on %s %s at: %s (ref: %s)", request.method,
+                     getattr(route, "path", None) or "unmatched", shown, ref)
+        return error(500, "internal_error",
+                     with_ref(f"Response did not match its declared model at: {shown}", ref))
 
     @app.exception_handler(Exception)
     async def _unhandled(request: Request, exc: Exception):
-        return error(500, "internal_error", f"{type(exc).__name__}: {exc}")
+        ref = error_ref()
+        logger.exception("Unhandled error on %s (ref: %s)", _where(request), ref, exc_info=exc)
+        return error(500, "internal_error", with_ref("Internal error.", ref))
 
     # -- middleware (last added runs first) -------------------------------
     @app.middleware("http")
@@ -610,7 +652,7 @@ def create_app(allowed_hosts: Optional[List[str]] = None, instance: Optional[str
         try:
             return SearchEngine().search(query, limit=limit, min_similarity=min_similarity)
         except Exception as e:
-            raise APIError(500, "retrieval_failed", f"{type(e).__name__}: {e}")
+            raise APIError(500, "retrieval_failed", "Search failed.") from e
 
     def document_index(results) -> Dict[str, Dict]:
         from upii.storage.db import DB
@@ -674,9 +716,11 @@ def create_app(allowed_hosts: Optional[List[str]] = None, instance: Optional[str
                         pass
 
             def on_error(doc, exc):
+                ref = error_ref()
+                logger.exception("Could not ingest a file (ref: %s)", ref, exc_info=exc)
                 files.append({"path": doc.path, "status": "error",
                               "document_hash": getattr(doc, "content_hash", None),
-                              "chunks": 0, "error": f"{type(exc).__name__}: {exc}"})
+                              "chunks": 0, "error": with_ref("Could not ingest this file.", ref)})
                 tick()
 
             ingest_documents(docs, db, LocalVectorStore(), Embedder(), RecursiveChunker(),
@@ -684,7 +728,7 @@ def create_app(allowed_hosts: Optional[List[str]] = None, instance: Optional[str
 
         if not files:
             raise APIError(422, "no_supported_files",
-                           f"No supported files (.md, .txt, .pdf; .mbox only by direct path) under {root}")
+                           "No supported files (.md, .txt, .pdf; .mbox only by direct path) at that path.")
 
         counts = {s: sum(1 for f in files if f["status"] == s)
                   for s in ("ingested", "updated", "skipped", "error")}
@@ -704,9 +748,13 @@ def create_app(allowed_hosts: Optional[List[str]] = None, instance: Optional[str
             result = run_ingest(root, recursive, progress=job["progress"])
             update = {"status": "done", "result": result}
         except APIError as e:
+            logger.exception("Ingest job failed: %s (ref: %s)", e.error, e.ref)
             update = {"status": "failed", "error": {"error": e.error, "detail": e.detail}}
-        except Exception as e:
-            update = {"status": "failed", "error": {"error": "ingest_failed", "detail": f"{type(e).__name__}: {e}"}}
+        except Exception:
+            ref = error_ref()
+            logger.exception("Ingest job failed (ref: %s)", ref)
+            update = {"status": "failed", "error": {"error": "ingest_failed",
+                                                    "detail": with_ref("Ingest failed.", ref)}}
         update["finished_at"] = datetime.now(timezone.utc).isoformat()
         with jobs_lock:
             job.update(update)
@@ -718,7 +766,7 @@ def create_app(allowed_hosts: Optional[List[str]] = None, instance: Optional[str
     def health():
         from upii.analysis.diagnostics import Doctor
 
-        checks = {name: _parse_check(res) for name, res in Doctor().check_all().items()}
+        checks = {name: _parse_check(res) for name, res in Doctor(redact=True).check_all().items()}
         return {
             "status": _overall([c["status"] for c in checks.values()]),
             "version": __version__,
@@ -746,7 +794,7 @@ def create_app(allowed_hosts: Optional[List[str]] = None, instance: Optional[str
         _note(request, query=req.path)
         root = os.path.abspath(os.path.expanduser(req.path))
         if not os.path.exists(root):
-            raise APIError(400, "path_not_found", f"Path does not exist on the server: {req.path}")
+            raise APIError(400, "path_not_found", "Path does not exist on the server.")
 
         if req.background:
             job_id = uuid.uuid4().hex
@@ -768,7 +816,7 @@ def create_app(allowed_hosts: Optional[List[str]] = None, instance: Optional[str
         with jobs_lock:
             job = jobs.get(job_id)
             if job is None:
-                raise APIError(404, "job_not_found", f"No ingest job {job_id} (jobs are kept in memory until restart)")
+                raise APIError(404, "job_not_found", "No such ingest job (jobs are kept in memory until restart).")
             return json.loads(json.dumps(job))
 
     @app.get("/inbox", dependencies=auth, response_model=InboxResponse, response_model_exclude_unset=True)
@@ -788,7 +836,7 @@ def create_app(allowed_hosts: Optional[List[str]] = None, instance: Optional[str
         stg = staging()
         target = find_event(stg, event_id, exact=True)
         if target is None:
-            raise APIError(404, "event_not_found", f"No inbox event with id {event_id}")
+            raise APIError(404, "event_not_found", "No inbox event with that id.")
         return stg, target
 
     @app.post("/inbox/{event_id}/approve", dependencies=auth, response_model=ApproveResponse,
@@ -853,10 +901,10 @@ def create_app(allowed_hosts: Optional[List[str]] = None, instance: Optional[str
                 # local_only -> always Ollama; otherwise the server's llm_provider setting.
                 llm = LocalLLM(provider="local" if req.local_only else None)
             except ModelError as e:
-                raise APIError(503, "model_unavailable", str(e))
+                raise APIError(503, "model_unavailable", "The answer model is not available.") from e
             if req.local_only and llm.is_mock:
                 raise APIError(503, "local_model_unavailable",
-                               f"No local answer model: Ollama is not reachable (model {config.llm_model}). "
+                               "No local answer model: Ollama is not reachable. "
                                "Start Ollama, or send no_answer=true for retrieval only.")
 
         # Only passages at or above rag_min_similarity; none -> "not found", no model call.
@@ -892,11 +940,11 @@ def create_app(allowed_hosts: Optional[List[str]] = None, instance: Optional[str
         try:
             answer = llm.answer(req.question, results)
         except Exception as e:
-            raise APIError(500, "generation_failed", f"{type(e).__name__}: {e}")
+            raise APIError(500, "generation_failed", "Answer generation failed.") from e
         if req.local_only and llm.is_mock:
             # Ollama answered the probe but generation failed; never pass off a mock.
             raise APIError(503, "local_model_unavailable",
-                           f"Local generation failed (model {config.llm_model}). "
+                           "Local generation failed. "
                            "Check `ollama list`, or send no_answer=true for retrieval only.")
         # Only the sources the answer cites; a not-found answer lists none.
         cited = [sources[n - 1] for n in answer.cited] if answer.found else []

@@ -302,7 +302,7 @@ def _ask_via_server(base: str, question: str, no_answer: bool) -> None:
         status, data = post({"question": question, "no_answer": False, "local_only": False})
     if status == 500:
         detail = data.get("detail", "")
-        console.print(f"[red]Generation failed: {escape(detail.split(': ', 1)[-1])}[/red]")
+        console.print(f"[red]Generation failed: {escape(detail)}[/red]")
         return
     model = data.get("model")
     if not data.get("found") and model is None:

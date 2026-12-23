@@ -3,6 +3,7 @@ or imports sentence-transformers / huggingface_hub / torch.
 """
 
 import os
+import secrets
 import shutil
 import sqlite3
 import logging
@@ -64,7 +65,24 @@ def remediation(name: str, result: str) -> str:
 
 
 class Doctor:
-    """System health checks."""
+    """System health checks.
+
+    ``redact=False`` (``upii doctor``, local terminal) keeps the full text of each
+    failure. ``redact=True`` (the HTTP API's /health) returns a fixed message plus
+    "(ref: <8 hex>)" on every failure path instead, and logs the exception locally with
+    logger.exception and the same ref: no exception text, path or hostname in the reply.
+    """
+
+    def __init__(self, redact: bool = False) -> None:
+        self.redact = redact
+
+    def _failed(self, check: str, level: str, full: str, fixed: str) -> str:
+        """Call from inside an ``except`` block."""
+        if not self.redact:
+            return full
+        ref = secrets.token_hex(4)
+        logger.exception("Health check %s: %s (ref: %s)", check, level, ref)
+        return f"{level}: {fixed} (ref: {ref})"
 
     def check_all(self) -> Dict[str, Any]:
         return {
@@ -92,9 +110,11 @@ class Doctor:
                 conn.close()
             return "OK"
         except sqlite3.DatabaseError as e:
-            return f"FAIL: database is unreadable or corrupt ({config.db_path}): {e}"
+            return self._failed("sqlite", "FAIL",
+                                f"FAIL: database is unreadable or corrupt ({config.db_path}): {e}",
+                                "database is unreadable or corrupt")
         except Exception as e:
-            return f"FAIL: {e}"
+            return self._failed("sqlite", "FAIL", f"FAIL: {e}", "database check failed")
 
     def check_vector_db(self) -> str:
         try:
@@ -104,7 +124,7 @@ class Doctor:
             count = vs.count()
             return f"OK ({count} vectors)"
         except Exception as e:
-            return f"FAIL: {e}"
+            return self._failed("vector_db", "FAIL", f"FAIL: {e}", "vector store check failed")
 
     def check_disk(self) -> str:
         try:
@@ -115,7 +135,7 @@ class Doctor:
                 return f"WARN: Low disk space ({free_gb} GB free)"
             return f"OK ({free_gb} GB free)"
         except Exception as e:
-            return f"FAIL: {e}"
+            return self._failed("disk", "FAIL", f"FAIL: {e}", "disk check failed")
 
     def check_model(self) -> str:
         try:
@@ -125,8 +145,11 @@ class Doctor:
             try:
                 llm = LocalLLM()
             except ModelError as e:
-                return f"FAIL: {e}"
+                return self._failed("model", "FAIL", f"FAIL: {e}",
+                                    "answer model is not configured correctly")
             if llm.use_gemini:
+                if self.redact:
+                    return f"OK (remote: {llm.gemini_model})"
                 return f"OK (remote: {llm.gemini_model}, llm_provider=remote)"
             if llm.is_mock:
                 return "WARN: Ollama offline (Using Mock LLM)"
@@ -153,9 +176,16 @@ class Doctor:
             if any(config.llm_model in m for m in model_names):
                 return f"OK (Found {config.llm_model})"
 
-            return f"WARN: Model {config.llm_model} not found in Ollama list: {model_names}"
+            full = f"WARN: Model {config.llm_model} not found in Ollama list: {model_names}"
+            if not self.redact:
+                return full
+            # No exception here: the model list goes to the log, not the reply.
+            ref = secrets.token_hex(4)
+            logger.warning("Health check model: WARN, %s (ref: %s)", full[len("WARN: "):], ref)
+            return f"WARN: the configured model is not in Ollama's model list (ref: {ref})"
         except Exception as e:
-            return f"FAIL: Ollama connection error: {e}"
+            return self._failed("model", "FAIL", f"FAIL: Ollama connection error: {e}",
+                                "Ollama connection error")
 
     def check_embedding(self) -> str:
         """Embedding model readiness. Never downloads or imports transformers."""
@@ -179,4 +209,4 @@ class Doctor:
                 return "WARN: No documents ingested yet"
             return f"OK (Last: {last})"
         except Exception as e:
-            return f"FAIL: {e}"
+            return self._failed("ingestion", "FAIL", f"FAIL: {e}", "ingestion check failed")
