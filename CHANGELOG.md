@@ -161,6 +161,9 @@ Versions remain `0.x` until signed installers ship as `v1.0.0`.
   The CLI exits with code 1 when any check FAILs, 0 otherwise.
 - `scripts/release/smoke_install_check.sh <wheel>` — smoke-test a wheel on a fresh
   install in an empty directory with HF_HUB_OFFLINE=1; exits non-zero if doctor fails.
+- `upii doctor` staging integrity check (T-103): flags pending non-delete inbox events
+  that have no matching `staging_docs` row as orphaned, returns a remediation hint;
+  preserves T-043 — no sentence_transformers, huggingface_hub or torch imported.
 
 ### Changed
 

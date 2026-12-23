@@ -39,6 +39,9 @@ _HINTS: dict[str, str] = {
         "The model is then cached and later runs work offline."
     ),
     "ingestion": "Run `upii ingest <folder>` to add your first documents.",
+    "staging": (
+        "Review or approve pending inbox events before running doctor again."
+    ),
 }
 
 
@@ -60,6 +63,8 @@ def remediation(name: str, result: str) -> str:
         return _HINTS["embedding"]
     if name == "ingestion":
         return _HINTS["ingestion"]
+    if name == "staging":
+        return _HINTS["staging"]
     return ""
 
 
@@ -74,6 +79,7 @@ class Doctor:
             "model": self.check_model(),
             "embedding": self.check_embedding(),
             "ingestion": self.check_last_ingestion(),
+            "staging": self.check_staging(),
         }
 
     def check_sqlite(self) -> str:
@@ -180,3 +186,44 @@ class Doctor:
             return f"OK (Last: {last})"
         except Exception as e:
             return f"FAIL: {e}"
+
+    def check_staging(self) -> str:
+        """Read-only integrity check for orphaned inbox events.
+
+        Flags pending non-delete events in *inbox_events* that have no
+        matching row in *staging_docs* (staged content may be missing).
+        Delete events are intentionally excluded because they carry no content.
+        """
+        path = config.staging_db_path
+        if not os.path.exists(path):
+            return "READY: no staging database"
+
+        try:
+            # Read-only open to avoid any file mutation.
+            conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+            cur = conn.cursor()
+
+            # Pending non-delete events lacking a staging_docs row.
+            orphans = cur.execute(
+                """SELECT e.event_id, e.file_path, e.event_type
+                   FROM events e
+                       LEFT JOIN staging_docs sd ON sd.source_event_id = e.event_id
+                  WHERE e.status = 'pending'
+                    AND e.event_type != 'deleted'
+                    AND sd.staging_id IS NULL"""
+            ).fetchall()
+
+            conn.close()
+        except sqlite3.OperationalError as e:
+            # May be corrupt or incompatible format.
+            return f"FAIL: staging database unreadable ({path}): {e}"
+
+        if not orphans:
+            return "OK"
+
+        ids = ", ".join(o[0] for o in orphans)
+        paths_list = ", ".join(o[1] for o in orphans)
+        return (
+            f"WARN: orphaned pending events ({len(orphans)}): "
+            f"{ids}; files may be missing staged content [{paths_list}]"
+        )
