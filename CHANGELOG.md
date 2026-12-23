@@ -21,7 +21,8 @@ Versions remain `0.x` until signed installers ship as `v1.0.0`.
   and tables say which. The tuned upii row runs on test only, and `tables.py` refuses it in a dev
   table; the pre-flight slice stays on dev and is labelled "not reported". New `tune.py` chooses
   the upii threshold on dev with retrieval only (no answerer, judge or paid call): evidence-hit rate
-  and memory tokens per candidate and budget, the highest threshold within one percentage point of "no threshold" at the 4,000-token budget, and a tuning log. `run.py` and `tune.py` refuse to
+  and memory tokens per candidate and budget, the highest threshold within one percentage point of
+  "no threshold" at the 4,000-token budget, and a tuning log. `run.py` and `tune.py` refuse to
   start when `src/` or `bench/memory/` has uncommitted or untracked changes. METHOD.md describes
   the context budgets, the Mem0 cell at cutoff 30, latency, result tables, the pre-flight slice,
   the split, the tuning protocol, self-judging and contamination.
