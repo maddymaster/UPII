@@ -7,6 +7,7 @@ fake hostname and a fake passage. None may appear anywhere in the response text.
 in the body must match the ref in exactly one log record, and that record must carry the
 exception (its traceback holds the sentinels: they go to the local log, not the client).
 """
+import json
 import logging
 import re
 import sqlite3
@@ -230,11 +231,14 @@ def _wait(c, job_id):
 def _check_job(c, resp, caplog, code, message, cause, root):
     assert resp.status_code == 202
     job = _wait(c, resp.json()["job_id"])
-    raw = c.get(f"/ingest/jobs/{resp.json()['job_id']}").text
     # The job record's own "path" field is the folder the client sent (paths in success
-    # bodies are T-101's scope); nothing else may carry a sentinel.
+    # bodies are T-101's scope); every other field, the error included, may carry no
+    # sentinel. Checked on the parsed body: JSON escapes Windows backslashes, so the raw
+    # text never contains str(root) there.
     assert job["path"] == str(root)
-    no_sentinels(raw.replace(str(root), ""))
+    rest = {k: v for k, v in job.items() if k != "path"}
+    no_sentinels(json.dumps(rest))
+    no_sentinels(json.dumps(job["error"]))
     assert job["status"] == "failed" and set(job["error"]) == {"error", "detail"}
     assert job["error"]["error"] == code
     ref = ref_of(job["error"]["detail"])
@@ -275,8 +279,12 @@ def test_on_error_for_an_ingest_file(ws, monkeypatch, caplog):
     monkeypatch.setattr(pipeline, "ingest_documents", fail_each)
     resp = client().post("/ingest", json={"path": str(_notes(ws))})
     assert resp.status_code == 200
-    no_sentinels(resp.text.replace(str(ws), ""))  # the files' own paths stay (T-101 scope)
-    files = resp.json()["files"]
+    body = resp.json()
+    # The files' own "path" fields and the top-level "path" stay (T-101 scope); checked on
+    # the parsed body so Windows backslash escaping cannot hide or fake a match.
+    files = body["files"]
+    no_sentinels(json.dumps({k: v for k, v in body.items() if k not in ("path", "files")}))
+    no_sentinels(json.dumps([{k: v for k, v in f.items() if k != "path"} for f in files]))
     assert len(files) == 2
     for f in files:
         assert f["status"] == "error"
