@@ -1,6 +1,7 @@
 import os
 import time
 import hashlib
+import secrets
 import threading
 from typing import Dict, Set, List, Tuple, Optional
 from upii.core.logger import logger
@@ -238,9 +239,13 @@ class FileSystemSource(Source):
 
             try:
                 self._run_scan_cycle()
-            except Exception as e:
-                logger.error(f"Error in watcher cycle: {e}")
-                self.storage.log_audit(self.name, "error", {"error": str(e)})
+            except Exception:
+                # The exception can name paths or hosts: it goes to the local log with a
+                # ref; the audit row (served by /audit) gets fixed text and the same ref.
+                ref = secrets.token_hex(4)
+                logger.exception("Watcher scan failed (ref: %s)", ref)
+                self.storage.log_audit(self.name, "error",
+                                       {"error": f"Watcher scan failed. (ref: {ref})"})
 
             time.sleep(self.poll_interval)
 

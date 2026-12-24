@@ -6,6 +6,7 @@ test_batch_ingest.py), the Ollama probe in /health is stubbed, and Ollama/Gemini
 calls are mocked, so no network is touched and the real upii.db is never opened.
 """
 import hashlib
+import hmac
 import os
 import time
 from dataclasses import fields
@@ -373,7 +374,12 @@ def test_audit_records_api_calls_by_hash_only(workspace, monkeypatch):
     assert api[0]["details"]["event_id"] == event_id
     assert api[1]["details"]["status"] == 401
     ask = api[2]["details"]
-    assert ask["query_sha256"] == _sha(question) and ask["status"] == 200 and ask["results"] == 2
+    # An HMAC keyed per install (T-101), not a plain SHA-256 anyone could recompute.
+    audit_key = (data / ".upii_audit_key").read_bytes()
+    assert "query_sha256" not in ask
+    assert ask["query_hmac_sha256"] == hmac.new(audit_key, question.encode("utf-8"),
+                                                hashlib.sha256).hexdigest()
+    assert ask["status"] == 200 and ask["results"] == 2
     # The inbox's own approval entry sits in the same trail.
     assert any(e["source"] == "inbox" and e["action"] == "approve" for e in entries)
 

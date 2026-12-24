@@ -185,6 +185,29 @@ Versions remain `0.x` until signed installers ship as `v1.0.0`.
 
 ### Changed
 
+- `upii serve` refuses to start without `UPII_API_KEY` when it would be reachable from other
+  machines: when the bind address is not loopback (for example `--host 0.0.0.0` or a LAN
+  address), or when `UPII_ALLOWED_HOSTS` lists a name that is not loopback. It prints why and
+  exits with code 1 before loading anything or binding the port. It used to print a warning and
+  serve. Loopback binds without a key, and every setup with a key, start as before.
+  `create_app()` raises `RuntimeError` in the same allowed-hosts case, for code that embeds the
+  app. Loopback means `localhost`, 127.0.0.0/8 and `::1`.
+- HTTP API `/ask`: `model.location` shows the Ollama address (`remote(<url>)`) only to callers
+  connecting from a loopback address; other callers get `remote`. The caller is the connection's
+  peer address, not the `Host` header. `local` and the Gemini `remote` value are unchanged, and
+  so are `upii ask`, the MCP server and the overlay.
+- HTTP API audit trail: an audited question or ingest path is now recorded as
+  `query_hmac_sha256`, an HMAC-SHA256 with a key kept per install, in place of the plain
+  `query_sha256`, so short or guessable questions cannot be confirmed by hashing guesses. The key
+  is 32 random bytes in `.upii_audit_key` beside `.upii_serve.json` in the memory folder, created
+  on first use with mode 0600 (on Windows the file inherits the folder's permissions). Keep it
+  out of backups you share. If the key cannot be created or read, the row carries no hash at all.
+  Audit rows written before this version keep their `query_sha256` and are not rewritten; values
+  from different installs, or from before and after this change, cannot be compared.
+- File watcher: a failed scan writes the fixed audit text "Watcher scan failed. (ref: <8 hex>)"
+  and logs the exception locally with the same ref; the audit row used to hold the exception
+  text. `/audit` serves older watcher error rows as "Watcher scan failed."; the stored rows and
+  `upii audit` are unchanged.
 - HTTP API (`upii serve`): error responses no longer carry exception text, paths or hostnames.
   Every error `detail` is a fixed message ending "(ref: <8 hex>)", and the exception is written to
   the local log (`upii.log` in the folder `upii` was started from, and stderr) with
@@ -272,6 +295,15 @@ Versions remain `0.x` until signed installers ship as `v1.0.0`.
   They must never be used as evidence. (T-004)
 
 ### Fixed
+
+- Shared chunks: one row per document (T-102). Two documents that contain the same chunk text get the same chunk id, and SQLite kept a single row for it, owned by the document ingested last. Deleting or editing that document removed text the other document still contained, and left SQLite and the vector store disagreeing. Chunk rows are now keyed by (chunk_id, doc_id), so each document keeps its own row and position, and a delete or edit removes only that document's rows. Also:
+  - The document cited for a shared chunk no longer depends on vector row order: it is the earliest ingested document that holds the chunk, then the lowest doc_id. For a chunk with no SQLite row (a store not yet repaired), it is the lowest doc_id among the vector hits.
+  - Many copies of one chunk (one vector row per document holding it) no longer fill the search pool and crowd out other results: the vector search now returns distinct chunks.
+  - The per-source chunk counts the MCP server reports now count each document's own chunks; shared chunks were undercounted.
+  - **Upgrade, automatic:** the first time upii opens an existing `upii.db`, it rebuilds the `chunks` and `tasks` tables with the new key, in one transaction. Every row is copied and nothing is removed; if anything fails, the transaction rolls back and the database is left as it was. **Back up `upii.db` before upgrading.** There is no automatic copy and no downgrade step. Older upii versions can still open a migrated database.
+  - **Upgrade, by hand:** `upii repair-chunks` adds the rows that older stores lost, from the vector store, which always kept one row per document. It reads the vector store without changing it and deletes nothing; running it again adds nothing. Vector rows whose document no longer exists are reported and left alone.
+  - Repaired rows have `chunk_index = -1` and empty offsets, because the chunk's position in that document was never stored. -1 means "position unknown", not a position. Re-ingesting the file with `upii ingest --force` restores the real values.
+  - No API change. Chunk ids and boundaries are unchanged.
 
 - Consent inbox: a capture could be approved or rejected before its content was staged. The file watcher and the calendar connector wrote the inbox event and its staged content in two separate transactions. Approving in between found no content, marked the item acknowledged and promoted nothing. Rejecting in between let the content arrive afterwards, so a rejected item kept it. Both now write the event and its content in one transaction (`StagingDB.add_event_with_staging_doc`), so the inbox sees both or neither. This was the cause of the intermittent `test_approve_promotes_to_durable` failure ("Expected approved, got no_content"). No API change (T-099).
 

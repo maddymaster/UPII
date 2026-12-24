@@ -122,9 +122,24 @@ class ContextRehydrator:
             return
         where_clause = self._build_time_filter(time_filter)
         try:
+            # search_scored is distinct by default: copies of one chunk (one row per
+            # document holding it) cannot fill the pool and crowd out other chunks.
             hits = self.vector_store.search_scored(query_vec, limit=pool, where_clause=where_clause)
         except Exception:
             hits = []
+
+        # The cited document must not depend on which copy LanceDB returned first:
+        # the earliest-ingested document holding the chunk (then the lowest doc_id),
+        # from SQLite; for a chunk with no SQLite row, the lowest doc_id among its hits.
+        fallback: Dict[str, str] = {}
+        for hit in hits:
+            chk = hit["chunk"]
+            if chk.chunk_hash not in fallback or chk.doc_hash < fallback[chk.chunk_hash]:
+                fallback[chk.chunk_hash] = chk.doc_hash
+        try:
+            owners = self.db.chunk_owners(list(fallback))
+        except Exception:
+            owners = {}
 
         now = datetime.now()
         for hit in hits:
@@ -132,7 +147,7 @@ class ContextRehydrator:
             cand = candidates.get(chk.chunk_hash)
             if cand is None:
                 cand = _Candidate(
-                    doc_hash=chk.doc_hash,
+                    doc_hash=owners.get(chk.chunk_hash, fallback[chk.chunk_hash]),
                     chunk_hash=chk.chunk_hash,
                     text=chk.text,
                     category="note",

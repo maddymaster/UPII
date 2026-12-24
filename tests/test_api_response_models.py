@@ -31,9 +31,9 @@ BASE_URL = "http://127.0.0.1"
 
 # Values that legitimately differ between two runs of the same scenario. They are
 # compared by type only, so a model that turned an int into a float would still show.
-# /ingest's query_sha256 hashes the folder path, which differs per run.
+# /ingest's query_hmac_sha256 hashes the folder path, which differs per run.
 VOLATILE_KEYS = {"job_id", "status_url", "started_at", "finished_at", "time", "timestamp",
-                 "ingestion_time", "latency_ms", "id", "event_id", "query_sha256"}
+                 "ingestion_time", "latency_ms", "id", "event_id", "query_hmac_sha256"}
 
 
 def _sha(text):
