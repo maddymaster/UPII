@@ -354,7 +354,7 @@ def test_tables_refuse_a_missing_configuration(tmp_path, capsys):
     out = tmp_path / "tables.md"
     rc = tables.main(["--benchmark", "locomo", "--out", str(out),
                       *[str(r) for r in runs if r.name != "upii-shipped"]])
-    assert rc != 0 and not out.exists()
+    assert rc == 2 and not out.exists()
     assert "upii: shipped (0.20)" in capsys.readouterr().err
 
 
@@ -377,8 +377,68 @@ def test_tables_refuse_a_missing_cell_category_or_paper_judge(tmp_path, capsys):
         out = root / "tables.md"
         rc = tables.main(["--benchmark", "locomo", "--out", str(out), *map(str, runs)])
         err = capsys.readouterr().err
-        assert rc != 0 and not out.exists(), case
+        assert rc == 2 and not out.exists(), case
         assert "vector" in err, (case, err)
+
+
+def test_tables_refuses_several_gaps_at_once(tmp_path, capsys):
+    """Item 7: a table with several gaps lists every gap and writes nothing."""
+    runs = _full_set(tmp_path)
+    # Corrupt two configs to create multiple gap types:
+    # 1) Drop a cell from vector's summary so the expected cell is missing
+    # 2) Drop accuracy from upii-tuned so it records incomplete metrics
+    for r in runs:
+        s = json.loads((r / "summary.json").read_text())
+        if r.name == "vector" and "budget_8000" in s.get("cells", []):
+            s["cells"].remove("budget_8000")
+            (r / "summary.json").write_text(json.dumps(s))
+        elif r.name == "upii-tuned":
+            del s["metrics"]["budget_1000"]["overall"]["accuracy"]
+            (r / "summary.json").write_text(json.dumps(s))
+    # Leave the Mem0 run out, so its configuration is missing too
+    kept = [r for r in runs if r.name != "mem0"]
+    assert len(kept) == len(runs) - 1
+    out = tmp_path / "tables.md"
+    rc = tables.main(["--benchmark", "locomo", "--out", str(out), *map(str, kept)])
+    assert rc == 2 and not out.exists()
+    gaps = [line.strip() for line in capsys.readouterr().err.splitlines()
+            if line.strip().startswith("- ")]
+    assert gaps == ["- vector / budget_8000: cell not in the run",
+                    "- mem0_oss: no run",
+                    "- upii: tuned / budget_1000: accuracy not recorded"], gaps
+
+
+# -- select_within_budget fix (T-095 item 6) -------------------------------------
+
+def test_select_within_budget_does_not_assume_growing_counts():
+    # tokens_of(k) values for k = 0, 1, 2, ...: block counts that do not grow with k.
+    for counts, available, expected in (([0, 12, 8, 9], 3, 0),  # the QA example
+                                        ([0, 12, 8, 9, 9], 4, 0),
+                                        ([0, 4, 9, 3, 20], 4, 3)):
+        got = runner.select_within_budget(available, 10, lambda k, c=counts: c[k])
+        assert got == expected, (counts, got)
+
+
+def test_select_within_budget_asks_only_up_to_the_first_misfit():
+    asked = []
+    counts = [0, 4, 9, 30, 1, 1]
+    runner.select_within_budget(5, 10, lambda k: asked.append(k) or counts[k])
+    assert asked == [1, 2, 3]
+
+
+def test_select_within_budget_normal_growing_counts():
+    """Item 6+test: normal monotone growth must still work."""
+    # Use runner (already imported via sys.path).
+    items = [5, 3, 4, 2]  # per-item sizes
+    cum = [0]
+    for v in items:
+        cum.append(cum[-1] + v)  # [0, 5, 8, 12, 14]
+
+    def tokens_of(k):
+        return cum[k] if k <= len(cum) - 1 else cum[-1]
+
+    result = runner.select_within_budget(4, 9, tokens_of)
+    assert result == 2  # 5+3=8≤9, 5+3+4=12>9 → k=2
 
 
 def test_tables_longmemeval_needs_no_paper_judge(tmp_path):

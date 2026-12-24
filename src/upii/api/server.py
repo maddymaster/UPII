@@ -494,9 +494,11 @@ def _response_location(loc, response_model):
             part = loc[idx]
 
             if isinstance(part, int):
-                out.append(str(part))
-                # If current type is a list/tuple, descend into item type
+                # Only treat int as a list index when origin is list/tuple.
+                # Otherwise it's an integer dict key → <key>.
                 if origin in (list, tuple) or (hasattr(origin, '__origin__') and origin.__name__ in ('List', 'Tuple')):
+                    out.append(str(part))
+                    # If current type is a list/tuple, descend into item type
                     if args:
                         model_tp = unwrap(args[0])
                         origin = typing.get_origin(model_tp)
@@ -508,8 +510,8 @@ def _response_location(loc, response_model):
 
             # String part — could be a model field or a dict key
             if isinstance(part, str):
-                # Check if this is the "response" root (always keep it)
-                if part == "response":
+                # Check if this is the "response" root (keep only at index 0)
+                if part == "response" and idx == 0:
                     out.append(part)
                     idx += 1
                     continue
@@ -701,10 +703,17 @@ def create_app(allowed_hosts: Optional[List[str]] = None, instance: Optional[str
         # failing values (passages, paths), so neither the body nor the log gets it:
         # field locations only. Handled here, it is not re-raised to the server log.
         locs = []
+        location_failed = False
         route = request.scope.get("route")
         response_model = getattr(route, "response_model", None) if route else None
         for e in exc.errors():
-            parts = _response_location(e.get("loc", ()), response_model or _Response)
+            try:
+                parts = _response_location(e.get("loc", ()), response_model or _Response)
+            except Exception:
+                # The raw loc and this exception (chained to the validation error) can carry
+                # the failing values: log neither, and no traceback.
+                parts = ["<location>"]
+                location_failed = True
             joined = ".".join(parts)
             if joined not in locs:
                 locs.append(joined)
@@ -712,8 +721,10 @@ def create_app(allowed_hosts: Optional[List[str]] = None, instance: Optional[str
         # logger.error, not logger.exception, on this path only (T-100 decision): the
         # traceback would carry the failing values into the log.
         ref = error_ref()
-        logger.error("Response did not match its model on %s %s at: %s (ref: %s)", request.method,
-                     getattr(route, "path", None) or "unmatched", shown, ref)
+        note = (" Could not work out a field location, so it is shown as <location>."
+                if location_failed else "")
+        logger.error("Response did not match its model on %s %s at: %s (ref: %s)%s",
+                     request.method, getattr(route, "path", None) or "unmatched", shown, ref, note)
         return error(500, "internal_error",
                      with_ref(f"Response did not match its declared model at: {shown}", ref))
 

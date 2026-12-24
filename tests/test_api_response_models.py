@@ -488,3 +488,87 @@ def test_weights_extra_key_not_in_body_or_log(env, caplog):
     logged = "\n".join(r.getMessage() for r in caplog.records)
     assert SECRETVALUE not in logged
     assert any(r.name == "upii.api" and expected_loc in r.getMessage() for r in caplog.records)
+
+
+# --- Items 2+3+4: _response_location edge-case tests (T-095) --------------------
+
+from pydantic import BaseModel  # noqa: E402
+from typing import Any  # noqa: E402
+
+
+class DictModel(BaseModel):
+    """A model with a plain dict field for testing int-key locations."""
+    weights: dict[str, float] = {}
+
+
+class DictAnyModel(BaseModel):
+    """A model with an Any field — open data path (unresolvable)."""
+    extra: Any = None
+
+
+def test_int_dict_key_becomes_key_placeholder():
+    """Item 2+4: an integer that is a dict key (not list index) must become <key>.
+
+    Current bug: _response_location appends str(int_key) before <key>, leaking '42'.
+    """
+    from upii.api.server import _response_location
+    loc = ("response", "weights", 42)
+    result = _response_location(loc, DictModel)
+    assert "<key>" in result, f"expected <key> for dict int-key, got: {result}"
+    assert "42" not in result, f"int key leaked as '42': {result}"
+
+
+def test_deep_response_key_is_sanitized():
+    """Item 3+4: the string 'response' must be kept only at index 0 (the pydantic root).
+
+    Current bug: any 'response' anywhere in the path is kept, even deep inside a dict.
+    """
+    from upii.api.server import _response_location
+    loc = ("response", "extra", "response", "nested")
+    result = _response_location(loc, DictAnyModel)
+    response_indices = [i for i, p in enumerate(result) if p == "response"]
+    assert len(response_indices) == 1 and response_indices[0] == 0, \
+        f"deep 'response' kept at index {response_indices}: {result}"
+
+
+def _location_failure(env, caplog, breaker):
+    import logging
+
+    tmp, monkeypatch = env
+    _setup(tmp, monkeypatch)
+    breaker(monkeypatch)  # puts SECRETVALUE into the failing loc
+
+    def bad_location(loc, model):
+        raise RuntimeError("corrupted location")
+
+    with patch("upii.api.server._response_location", bad_location):
+        caplog.set_level(logging.DEBUG)
+        return TestClient(create_app(), base_url=BASE_URL).post(
+            "/search", json={"query": "alpha", "limit": 1})
+
+
+@pytest.mark.parametrize("breaker", [_break_weights_with_key, _break_scores_with_key])
+def test_location_helper_failure_logs_no_values_and_no_traceback(env, caplog, breaker):
+    """Items 1 and 4: if _response_location raises, the log gets a fixed line only.
+
+    The raw loc holds the secret dict key, and the helper's exception is chained to the
+    validation error, so a traceback would carry the failing values too.
+    """
+    import logging
+
+    resp = _location_failure(env, caplog, breaker)
+    assert resp.status_code == 500
+    body = resp.json()
+    server.ErrorBody.model_validate(body)
+    assert body["error"] == "internal_error"
+    assert body["detail"].startswith(
+        "Response did not match its declared model at: <location> (ref: ")
+    assert SECRETVALUE not in resp.text
+    for r in caplog.records:  # the message and any traceback
+        text = r.getMessage()
+        if r.exc_info:
+            text += logging.Formatter().formatException(r.exc_info)
+        assert SECRETVALUE not in text and SECRET not in text, r.getMessage()
+    api = [r for r in caplog.records if r.name == "upii.api"]
+    assert api and not any(r.exc_info for r in api)
+    assert any("Could not work out a field location" in r.getMessage() for r in api)
