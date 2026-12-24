@@ -486,22 +486,13 @@ def select_within_budget(available: int, budget: int, tokens_of) -> int:
     """How many results, taken in rank order, fit in ``budget`` tokens.
 
     ``tokens_of(k)`` is the token count of the memory block built from the first ``k``
-    results. Stops at the first result that does not fit, even if a later, shorter one
-    would. Counts grow with ``k``, so the answer is found by bisection and then checked.
+    results. Walks forward from 0 and stops at the first result that does not fit, even if
+    a later, shorter one would. Makes no assumption that counts grow with ``k``.
     """
-    lo, hi = 0, available  # tokens_of(lo) fits (or lo == 0); find the largest k that fits
-    while lo < hi:
-        mid = (lo + hi + 1) // 2
-        if tokens_of(mid) <= budget:
-            lo = mid
-        else:
-            hi = mid - 1
-    if lo < available and tokens_of(lo + 1) <= budget:  # counts were not monotone: walk
-        k = 0
-        while k < available and tokens_of(k + 1) <= budget:
-            k += 1
-        return k
-    return lo
+    k = 0
+    while k < available and tokens_of(k + 1) <= budget:
+        k += 1
+    return k
 
 
 def cell_size(label: str, available: int, harness_limit: int | None = HARNESS_MEMORY_LIMIT,

@@ -700,15 +700,17 @@ def create_app(allowed_hosts: Optional[List[str]] = None, instance: Optional[str
         # failing values (passages, paths), so neither the body nor the log gets it:
         # field locations only. Handled here, it is not re-raised to the server log.
         locs = []
+        location_failed = False
         route = request.scope.get("route")
         response_model = getattr(route, "response_model", None) if route else None
         for e in exc.errors():
             try:
                 parts = _response_location(e.get("loc", ()), response_model or _Response)
             except Exception:
-                # _response_location can raise on exotic types; never leak request/response data.
+                # The raw loc and this exception (chained to the validation error) can carry
+                # the failing values: log neither, and no traceback.
                 parts = ["<location>"]
-                logger.exception("_response_location failed for loc %s", e.get("loc", ()))
+                location_failed = True
             joined = ".".join(parts)
             if joined not in locs:
                 locs.append(joined)
@@ -716,8 +718,10 @@ def create_app(allowed_hosts: Optional[List[str]] = None, instance: Optional[str
         # logger.error, not logger.exception, on this path only (T-100 decision): the
         # traceback would carry the failing values into the log.
         ref = error_ref()
-        logger.error("Response did not match its model on %s %s at: %s (ref: %s)", request.method,
-                     getattr(route, "path", None) or "unmatched", shown, ref)
+        note = (" Could not work out a field location, so it is shown as <location>."
+                if location_failed else "")
+        logger.error("Response did not match its model on %s %s at: %s (ref: %s)%s",
+                     request.method, getattr(route, "path", None) or "unmatched", shown, ref, note)
         return error(500, "internal_error",
                      with_ref(f"Response did not match its declared model at: {shown}", ref))
 

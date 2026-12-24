@@ -165,24 +165,6 @@ Versions remain `0.x` until signed installers ship as `v1.0.0`.
   that have no matching `staging_docs` row as orphaned, returns a remediation hint;
   preserves T-043 — no sentence_transformers, huggingface_hub or torch imported.
 
-### Fixed
-
-- API error responses: unresolvable dict-key locations in `_response_location` are now
-  replaced with `<key>` (for example `response.weights.<key>`) so no input value leaks
-  into the body or log; an integer key used as a dict key (not list index) is correctly
-  sanitized to `<key>`; the string `"response"` kept as a dict key deep in a path is now
-  replaced with `<key>` (only the root `"response"` at index 0 is preserved); and
-  `_response_location` failures are wrapped in try/except so the original exception text
-  cannot leak into logs or response bodies. `docs/api.md` documents the `<key>` placeholder.
-- `bench/memory/run.py`: `select_within_budget` uses a forward walk instead of bisection,
-  so it stops at the first item that does not fit regardless of whether later items shrink;
-  non-monotone token counts no longer cause wrong budget selection. `test_cells_tables.py`
-  adds tests for the QA example and for normal monotone growth.
-- `bench/memory/tables.py`: docstring clarified that `full_history` and `no_context` are
-  both unbudgeted references (not "unbudgeted reference" only for one). `test_cells_tables.py`
-  asserts `rc == 2` (not `rc != 0`) on refusal tests and adds a multi-gap test that checks
-  every gap is listed.
-
 ### Changed
 
 - `upii serve` refuses to start without `UPII_API_KEY` when it would be reachable from other
@@ -296,6 +278,8 @@ Versions remain `0.x` until signed installers ship as `v1.0.0`.
 
 ### Fixed
 
+- API: when a response fails its own model (a server bug), the field locations in the 500 body and the log no longer carry values (T-095). A dict key in a location is shown as `<key>` (for example `response.weights.<key>`), including integer dict keys and a key named `response` anywhere but the start. If the location cannot be worked out at all, it is shown as `<location>`, and the one log line says so with no location values and no traceback. The 500 body keeps its shape; `docs/api.md` describes both placeholders.
+- Memory benchmark harness: `select_within_budget` in `bench/memory/run.py` now walks the ranked results forward and stops at the first one that does not fit the budget, as METHOD.md describes. It used to bisect, which assumed the memory block's token count only grows as results are added; where it does not, it could choose the wrong number of results (T-095). The `tables.py` refusal tests now check for exit code 2, and a new test checks that several gaps are all listed and no file is written. The `tables.py` docstring now says both full history and no context are unbudgeted.
 - Shared chunks: one row per document (T-102). Two documents that contain the same chunk text get the same chunk id, and SQLite kept a single row for it, owned by the document ingested last. Deleting or editing that document removed text the other document still contained, and left SQLite and the vector store disagreeing. Chunk rows are now keyed by (chunk_id, doc_id), so each document keeps its own row and position, and a delete or edit removes only that document's rows. Also:
   - The document cited for a shared chunk no longer depends on vector row order: it is the earliest ingested document that holds the chunk, then the lowest doc_id. For a chunk with no SQLite row (a store not yet repaired), it is the lowest doc_id among the vector hits.
   - Many copies of one chunk (one vector row per document holding it) no longer fill the search pool and crowd out other results: the vector search now returns distinct chunks.

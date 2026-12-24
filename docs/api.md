@@ -19,8 +19,9 @@ Rules that apply to every endpoint:
   `500 {"error": "internal_error", "detail": "Response did not match its declared model at: <locations>"}`.
   It names field locations only (for example `response.results.0.scores.fused`), never the
   values. Dict-key parts that cannot be resolved against the model are replaced with `<key>`
-  (for example `response.weights.<key>`) so no input value leaks into the body or log. The
-  server log gets one line with the same locations and no traceback.
+  (for example `response.weights.<key>`) so no input value leaks into the body or log. If a
+  location cannot be worked out at all, it is shown as `<location>`. The server log gets one
+  line with the same locations (saying when one is shown as `<location>`) and no traceback.
 - With `UPII_API_KEY` set, every endpoint needs the `X-API-Key` header.
 
 ## GET /health → `HealthResponse`
