@@ -535,3 +535,320 @@ def test_read_only_store_opens_without_lock_and_cannot_be_cleaned(memory, caplog
         assert _versions(store) == before
     finally:
         os.chmod(vec, 0o755)
+
+
+# -- automatic maintenance after writes (T-085) --------------------------------
+#
+# Every add / delete / delete_chunks checks the table's version number before and
+# after the write; crossing a multiple of AUTO_MAINTENANCE_EVERY runs grace-mode
+# maintenance once. Most tests use a small threshold and no grace, for speed, and
+# unique content per edit, so the bounds are about versions, not repeated rows.
+
+def _auto(monkeypatch, every=10, grace=timedelta(0)):
+    from upii.storage import vector
+
+    monkeypatch.setattr(vector, "AUTO_MAINTENANCE_EVERY", every, raising=False)
+    monkeypatch.setattr(vector, "MAINTENANCE_GRACE", grace, raising=False)
+    monkeypatch.setattr(vector, "_auto_state", {}, raising=False)  # a fresh process
+    return vector
+
+
+def _spy_optimize(monkeypatch, store, fail=None):
+    """Record every table.optimize call (its keyword arguments); optionally raise."""
+    calls = []
+    table_cls = type(store._get_table())
+    real = table_cls.optimize
+
+    def spy(self, *args, **kwargs):
+        calls.append(kwargs)
+        if fail is not None:
+            raise fail
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(table_cls, "optimize", spy)
+    return calls
+
+
+def _seeded(n=1):
+    """A store whose table exists, after n single-row appends (versions 1..n)."""
+    from upii.storage.vector import LocalVectorStore
+
+    store = LocalVectorStore()
+    for i in range(n):
+        store.add([_chunk(i, "seed")])
+    return store
+
+
+def _versions(store) -> int:
+    return len(store._get_table().list_versions())
+
+
+def _dir_bytes(path) -> int:
+    return sum(os.path.getsize(os.path.join(d, f)) for d, _, fs in os.walk(path) for f in fs)
+
+
+def test_auto_maintenance_is_not_run_on_every_write(workdir, monkeypatch):
+    """Threshold 10: one write runs nothing; 25 writes in all run it exactly twice
+    (versions 10 and 20 crossed)."""
+    _auto(monkeypatch, every=10)
+    store = _seeded(1)
+    calls = _spy_optimize(monkeypatch, store)
+    store.add([_chunk(1, "w")])
+    assert calls == []
+    for i in range(2, 25):
+        store.add([_chunk(i, "w")])
+    assert len(calls) == 2
+
+
+def test_auto_maintenance_counts_across_short_lived_store_objects(workdir, monkeypatch):
+    """Callers make a new LocalVectorStore per request or command; the table version is
+    the counter, so a new object per write still triggers."""
+    from upii.storage.vector import LocalVectorStore
+
+    _auto(monkeypatch, every=10)
+    calls = _spy_optimize(monkeypatch, _seeded(1))
+    for i in range(1, 25):
+        LocalVectorStore().add([_chunk(i, "w")])
+    assert len(calls) == 2
+
+
+def test_auto_maintenance_uses_the_grace_period_never_offline(workdir, monkeypatch):
+    """With the default grace, the automatic run passes the 5-minute grace to optimize,
+    and never takes the offline path (no maintenance.lock, no zero grace)."""
+    from upii.storage import vector
+
+    _auto(monkeypatch, every=10, grace=timedelta(minutes=5))
+    store = _seeded(1)
+    calls = _spy_optimize(monkeypatch, store)
+    offline = []
+    real_take = vector._take_maintenance_lock
+    monkeypatch.setattr(vector, "_take_maintenance_lock",
+                        lambda *a, **k: offline.append(a) or real_take(*a, **k))
+    scans = []  # the reader scan only offline maintenance does
+    real_scan = vector._other_readers
+    monkeypatch.setattr(vector, "_other_readers", lambda *a: scans.append(a) or real_scan(*a))
+    for i in range(1, 12):
+        store.add([_chunk(i, "w")])
+    assert calls == [{"cleanup_older_than": timedelta(minutes=5)}]
+    assert offline == [] and scans == []
+    assert vector.MAINTENANCE_GRACE == timedelta(minutes=5)
+
+
+def test_auto_maintenance_default_threshold_and_grace():
+    """The documented defaults: every 100 table versions, 5-minute grace."""
+    from upii.storage import vector
+
+    assert vector.AUTO_MAINTENANCE_EVERY == 100
+    assert vector.MAINTENANCE_GRACE == timedelta(minutes=5)
+
+
+def test_auto_maintenance_real_grace_and_catch_up(workdir, monkeypatch):
+    """A run keeps versions younger than the grace; the first write after the grace
+    has passed runs maintenance again (catch-up) and removes them."""
+    import time
+
+    _auto(monkeypatch, every=10, grace=timedelta(seconds=1.5))
+    store = _seeded(1)
+    calls = _spy_optimize(monkeypatch, store)
+    for i in range(1, 10):  # version 10: first run, every version is still young
+        store.add([_chunk(i, "w")])
+    assert len(calls) == 1
+    assert _versions(store) > 5
+    store.add([_chunk(10, "w")])  # within the grace: no catch-up yet
+    assert len(calls) == 1
+    time.sleep(1.8)
+    store.add([_chunk(11, "w")])  # after the grace: catch-up, without a new crossing
+    assert len(calls) == 2
+    assert _versions(store) <= 3
+    assert store.count() == 12
+
+
+def test_auto_maintenance_first_write_in_a_new_process(workdir, monkeypatch):
+    """A store that already holds more versions than the threshold (from before T-085,
+    or a burst in an earlier process) is maintained on this process's first write,
+    once."""
+    from upii.storage.vector import LocalVectorStore
+
+    _auto(monkeypatch, every=10**9)  # build up versions with no automatic run
+    store = _seeded(25)
+    assert _versions(store) == 25
+    _auto(monkeypatch, every=10)  # a new process
+    store = LocalVectorStore()
+    calls = _spy_optimize(monkeypatch, store)
+    store.add([_chunk(100, "w")])  # version 26: no multiple of 10 crossed
+    assert len(calls) == 1
+    assert _versions(store) <= 2
+    store.add([_chunk(101, "w")])
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("method", ["add", "delete", "delete_chunks"])
+def test_auto_maintenance_failure_never_fails_the_write(workdir, monkeypatch, caplog, method):
+    """If maintenance raises, the write that triggered it still succeeds and one
+    warning is logged, without the error text (it can name rows)."""
+    import logging
+
+    _auto(monkeypatch, every=10, grace=timedelta(hours=1))
+    store = _seeded(9)  # the next write makes version 10
+    _spy_optimize(monkeypatch, store, fail=RuntimeError("SECRET-ROW doc_seed_3 boom"))
+    caplog.set_level(logging.DEBUG, logger="upii.vector")
+    if method == "add":
+        store.add([_chunk(50, "w")])
+        assert store.count() == 10
+    elif method == "delete":
+        store.delete("doc_seed_3")
+        assert store.count() == 8
+    else:
+        store.delete_chunks(["seed_4"])
+        assert store.count() == 8
+    store.add([_chunk(51, "w")])  # no second warning: the retry waits for the grace
+    warnings = [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert len(warnings) == 1, [r.getMessage() for r in warnings]
+    text = "\n".join(r.getMessage() for r in caplog.records)
+    assert "SECRET-ROW" not in text and "doc_seed_3" not in text
+    assert not any(r.exc_info for r in caplog.records)
+
+
+def test_auto_maintenance_keeps_old_reader_and_other_process_writer_working(workdir, monkeypatch):
+    """With the real 5-minute grace: a reader holding an older version keeps reading,
+    and a writer in another process appending at the same time loses nothing, while
+    this process's writes trigger automatic maintenance."""
+    import subprocess
+
+    _auto(monkeypatch, every=5, grace=timedelta(minutes=5))
+    store = _seeded(3)
+    calls = _spy_optimize(monkeypatch, store)
+    reader = store._get_table()
+    rows_before = len(_read_all(reader))
+
+    writer = (
+        "import sys\n"
+        "from upii.core.config import config\n"
+        "config.vector_store_path = sys.argv[1]\n"
+        "from upii.core.types import Chunk\n"
+        "from upii.storage.vector import LocalVectorStore\n"
+        "for i in range(40):\n"
+        "    LocalVectorStore().add([Chunk(doc_hash=f'doc_p_{i}', chunk_hash=f'p_{i}',\n"
+        "        text=f'text p {i}', start_char=0, end_char=0, embedding=[0.5] * 8)])\n"
+        "print('done', flush=True)\n"
+    )
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.path.abspath(_REPO_SRC) + os.pathsep + env.get("PYTHONPATH", "")
+    from upii.core.config import config
+    proc = subprocess.Popen([sys.executable, "-c", writer, config.vector_store_path],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+    for i in range(30):
+        store.add([_chunk(i, "w")])
+    out, err = proc.communicate(timeout=300)
+    assert proc.returncode == 0 and "done" in out, err[-2000:]
+    assert calls, "automatic maintenance did not run"
+    assert len(_read_all(reader)) == rows_before
+    from upii.storage.vector import LocalVectorStore
+    assert LocalVectorStore().count() == 3 + 30 + 40
+
+
+def _pipeline_env(tmp_path):
+    from upii.storage.db import DB
+
+    db = DB()
+    db.init_db()
+    notes = tmp_path / "notes"
+    notes.mkdir()
+    return db, notes
+
+
+def _ingest_dir(notes, db, store):
+    from test_incremental import FakeEmbedder
+    from upii.ingestion.chunker import RecursiveChunker
+    from upii.ingestion.loader import LocalLoader
+    from upii.ingestion.pipeline import ingest_documents
+
+    return ingest_documents(LocalLoader().load(str(notes)), db, store, FakeEmbedder(),
+                            RecursiveChunker())
+
+
+def _edit_all(notes, round_):
+    for f in sorted(notes.iterdir()):
+        f.write_text(f"{f.stem} edit {round_}: " + " ".join(
+            f"word{round_}x{i}" for i in range(40)), encoding="utf-8")
+
+
+def _edits_and_deletes(tmp_path, store, rounds=8):
+    """Ingest 6 files, edit every file in each round, deleting one file per round
+    after round 3; returns the version count after each round."""
+    from upii.ingestion.pipeline import remove_document
+
+    db, notes = _pipeline_env(tmp_path)
+    for k in range(6):
+        (notes / f"note{k}.md").write_text(f"note {k} first", encoding="utf-8")
+    _ingest_dir(notes, db, store)
+    seen = []
+    for r in range(rounds):
+        _edit_all(notes, r)
+        _ingest_dir(notes, db, store)
+        if r >= 3:
+            victim = sorted(notes.iterdir())[0]
+            remove_document(db, store, path=str(victim))
+            victim.unlink()
+        seen.append(_versions(store))
+    return db, notes, seen
+
+
+def test_edits_and_deletes_keep_versions_and_size_bounded(tmp_path, monkeypatch):
+    """Acceptance: editing and deleting documents through the ingest pipeline keeps the
+    number of table versions bounded and the store size near a fresh copy of the live
+    rows. The control (trigger off) shows the versions grow with every write."""
+    import lancedb
+
+    from upii.core.config import config
+    from upii.storage.vector import LocalVectorStore
+
+    monkeypatch.setattr(config, "db_path", str(tmp_path / "ctl" / "upii.db"))
+    monkeypatch.setattr(config, "vector_store_path", str(tmp_path / "ctl" / "vectors"))
+    (tmp_path / "ctl").mkdir()
+    _auto(monkeypatch, every=10**9)
+    _, _, control = _edits_and_deletes(tmp_path / "ctl", LocalVectorStore())
+    assert control[-1] > 40 and control == sorted(control)
+
+    (tmp_path / "auto").mkdir()
+    monkeypatch.setattr(config, "db_path", str(tmp_path / "auto" / "upii.db"))
+    monkeypatch.setattr(config, "vector_store_path", str(tmp_path / "auto" / "vectors"))
+    _auto(monkeypatch, every=10)
+    store = LocalVectorStore()
+    db, notes, seen = _edits_and_deletes(tmp_path / "auto", store)
+    assert max(seen) <= 10 + 8, seen  # threshold plus one round's writes at most
+
+    live = store._get_table().to_arrow()
+    assert live.num_rows == store.count() > 0
+    fresh = tmp_path / "fresh"
+    lancedb.connect(str(fresh)).create_table("vectors", data=live)
+    assert _dir_bytes(config.vector_store_path) <= 3 * _dir_bytes(fresh)
+    assert _dir_bytes(config.vector_store_path) < _dir_bytes(tmp_path / "ctl" / "vectors")
+
+
+def test_batch_ingest_of_many_edits_stays_bounded(tmp_path, monkeypatch):
+    """One ingest_documents run that edits many files (a delete per edited file plus
+    buffered adds) triggers on its own, ends bounded, and every live row is there."""
+    from upii.core.config import config
+    from upii.storage.vector import LocalVectorStore
+
+    monkeypatch.setattr(config, "db_path", str(tmp_path / "upii.db"))
+    monkeypatch.setattr(config, "vector_store_path", str(tmp_path / "vectors"))
+    _auto(monkeypatch, every=10)
+    store = LocalVectorStore()
+    db, notes = _pipeline_env(tmp_path)
+    for k in range(30):
+        (notes / f"n{k:02d}.md").write_text(f"note {k} first", encoding="utf-8")
+    _ingest_dir(notes, db, store)
+    calls = _spy_optimize(monkeypatch, store)
+    _edit_all(notes, 1)
+    results = _ingest_dir(notes, db, store)
+    assert [r.status for r in results] == ["updated"] * 30
+    assert len(calls) >= 2
+    assert _versions(store) <= 10 + 2
+    conn = db.get_connection()
+    n_chunks = conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
+    conn.close()
+    assert store.count() == n_chunks
+    texts = {r["text"] for r in store._get_table().to_arrow().to_pylist()}
+    assert all(any(f"n{k:02d} edit 1" in t for t in texts) for k in range(30))

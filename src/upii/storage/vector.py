@@ -30,6 +30,27 @@ logger = logging.getLogger("upii.vector")
 # and no reader can register between the scan and the end of the cleanup.
 # Only exclusive, non-blocking locks are used, so the logic is the same on every OS.
 
+# -- automatic maintenance (T-085) ---------------------------------------------
+# Each LanceDB append or delete writes a new table version, and old versions keep
+# their data files until maintenance removes them. After every write, LocalVectorStore
+# compares the table's version number before and after it; when the write crosses a
+# multiple of AUTO_MAINTENANCE_EVERY, grace-mode maintenance runs once, inline. The
+# table version is the counter, so short-lived store objects, the CLI, the server and
+# the inbox all count together, across processes.
+#
+# Grace mode only (never offline): versions from the last MAINTENANCE_GRACE stay, so a
+# reader on an older version keeps working (T-087). Two catch-ups cover versions a run
+# had to keep: in this process, the first write after the grace has passed since a run
+# that left versions behind runs it again; and the first write of a process runs it if
+# the store already holds more than AUTO_MAINTENANCE_EVERY versions. A failure is logged
+# as one warning and never fails the write. Limit: after a burst, a process that stops
+# writing keeps that burst's young versions until its next write.
+
+AUTO_MAINTENANCE_EVERY = 100
+MAINTENANCE_GRACE = timedelta(minutes=5)
+_auto_state: Dict[str, Dict[str, Any]] = {}  # store realpath -> {"checked", "retry_after"}
+_auto_lock = threading.Lock()
+
 LOCKS_DIR = "locks"
 MAINTENANCE_LOCK = "maintenance.lock"
 REGISTER_TIMEOUT_S = 60.0   # how long a reader waits for running offline maintenance
@@ -240,11 +261,14 @@ class LocalVectorStore:
             table = self._get_table()
             if table is None:
                 # Create
-                self.db.create_table(self.table_name, data=data)
+                table = self.db.create_table(self.table_name, data=data)
+                before = None
             else:
+                before = table.version
                 table.add(data)
         except Exception as e:
             raise StorageError(f"LanceDB error: {e}")
+        self._after_write(table, before)
 
     def delete(self, doc_hash: str) -> None:
         """Delete all vectors belonging to a document (by ``doc_id``).
@@ -258,9 +282,11 @@ class LocalVectorStore:
         try:
             # Escape single quotes to keep the SQL predicate well-formed.
             safe = doc_hash.replace("'", "''")
+            before = table.version
             table.delete(f"doc_id = '{safe}'")
         except Exception as e:
             raise StorageError(f"LanceDB delete error: {e}")
+        self._after_write(table, before)
 
     def delete_chunks(self, chunk_ids: List[str]) -> None:
         """Delete specific vectors by chunk id (``id`` column). No-op if empty."""
@@ -271,9 +297,55 @@ class LocalVectorStore:
             return
         try:
             quoted = ",".join("'" + c.replace("'", "''") + "'" for c in chunk_ids)
+            before = table.version
             table.delete(f"id IN ({quoted})")
         except Exception as e:
             raise StorageError(f"LanceDB delete error: {e}")
+        self._after_write(table, before)
+
+    def _after_write(self, table, before: Optional[int]) -> None:
+        """Run grace-mode maintenance if this write made it due (see AUTO_MAINTENANCE_EVERY).
+
+        ``before`` is the table version just before the write, or None if the write
+        created the table. Never raises: the write has already succeeded.
+        """
+        try:
+            every = AUTO_MAINTENANCE_EVERY
+            after = table.version
+            key = os.path.realpath(os.path.abspath(config.vector_store_path))
+            with _auto_lock:
+                state = _auto_state.setdefault(key, {"checked": False, "retry_after": None})
+                first, state["checked"] = not state["checked"], True
+                retry_after = state["retry_after"]
+            due = before is not None and every > 0 and after // every > before // every
+            if not due and retry_after is not None and time.monotonic() >= retry_after:
+                due = True  # a run had to keep young versions; the grace has passed
+            if not due and first and before is not None:
+                due = len(table.list_versions()) > every  # versions left by an earlier process
+            if due:
+                self._auto_maintain(table, key)
+        except Exception as exc:  # noqa: BLE001 - the write already succeeded
+            logger.warning("Automatic vector store maintenance check failed (%s); the write "
+                           "itself succeeded.", type(exc).__name__)
+
+    @staticmethod
+    def _auto_maintain(table, key: str) -> None:
+        grace = MAINTENANCE_GRACE
+        retry = time.monotonic() + grace.total_seconds()
+        try:
+            table.optimize(cleanup_older_than=grace)
+            left = len(table.list_versions())
+        except Exception as exc:  # noqa: BLE001 - never fail the write
+            # Only the type: LanceDB error text can carry row ids or predicates.
+            logger.warning("Automatic vector store maintenance failed (%s); the write itself "
+                           "succeeded. It is tried again after the grace period.",
+                           type(exc).__name__)
+            left = None
+        else:
+            logger.debug("Automatic vector store maintenance: %d version(s) left", left)
+        with _auto_lock:
+            _auto_state.setdefault(key, {"checked": True})["retry_after"] = (
+                None if left == 1 else retry)
 
     def search(self, query_vec: List[float], limit: int = 5, where_clause: Optional[str] = None) -> List[Chunk]:
         table = self._get_table()
@@ -425,7 +497,7 @@ class LocalVectorStore:
         Returns ``{"versions_before": int, "versions_after": int, "error": str | None}``.
         """
         if not offline:
-            return self._optimize(timedelta(minutes=5))
+            return self._optimize(MAINTENANCE_GRACE)
 
         store = os.path.realpath(os.path.abspath(config.vector_store_path))
         if os.path.isdir(store) and not os.access(store, os.W_OK):
