@@ -167,6 +167,29 @@ Versions remain `0.x` until signed installers ship as `v1.0.0`.
 
 ### Changed
 
+- `upii serve` refuses to start without `UPII_API_KEY` when it would be reachable from other
+  machines: when the bind address is not loopback (for example `--host 0.0.0.0` or a LAN
+  address), or when `UPII_ALLOWED_HOSTS` lists a name that is not loopback. It prints why and
+  exits with code 1 before loading anything or binding the port. It used to print a warning and
+  serve. Loopback binds without a key, and every setup with a key, start as before.
+  `create_app()` raises `RuntimeError` in the same allowed-hosts case, for code that embeds the
+  app. Loopback means `localhost`, 127.0.0.0/8 and `::1`.
+- HTTP API `/ask`: `model.location` shows the Ollama address (`remote(<url>)`) only to callers
+  connecting from a loopback address; other callers get `remote`. The caller is the connection's
+  peer address, not the `Host` header. `local` and the Gemini `remote` value are unchanged, and
+  so are `upii ask`, the MCP server and the overlay.
+- HTTP API audit trail: an audited question or ingest path is now recorded as
+  `query_hmac_sha256`, an HMAC-SHA256 with a key kept per install, in place of the plain
+  `query_sha256`, so short or guessable questions cannot be confirmed by hashing guesses. The key
+  is 32 random bytes in `.upii_audit_key` beside `.upii_serve.json` in the memory folder, created
+  on first use with mode 0600 (on Windows the file inherits the folder's permissions). Keep it
+  out of backups you share. If the key cannot be created or read, the row carries no hash at all.
+  Audit rows written before this version keep their `query_sha256` and are not rewritten; values
+  from different installs, or from before and after this change, cannot be compared.
+- File watcher: a failed scan writes the fixed audit text "Watcher scan failed. (ref: <8 hex>)"
+  and logs the exception locally with the same ref; the audit row used to hold the exception
+  text. `/audit` serves older watcher error rows as "Watcher scan failed."; the stored rows and
+  `upii audit` are unchanged.
 - HTTP API (`upii serve`): error responses no longer carry exception text, paths or hostnames.
   Every error `detail` is a fixed message ending "(ref: <8 hex>)", and the exception is written to
   the local log (`upii.log` in the folder `upii` was started from, and stderr) with

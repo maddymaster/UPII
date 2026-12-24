@@ -498,23 +498,35 @@ def serve(
     """Run the local HTTP API (needs: pip install "upii\\[api]")."""
     try:
         import uvicorn
-        from upii.api.server import LOOPBACK_HOSTS, create_app, use_data_dir
+        from upii.api.server import create_app, env_allowed_hosts, is_loopback_host, use_data_dir
     except ImportError:
         console.print('[red]The HTTP API needs the optional extra:[/red] pip install "upii\\[api]"')
         raise typer.Exit(code=1)
 
+    # Refuse before loading or binding anything: without a key, anyone who can reach a
+    # non-loopback address (or send an allowed host name) could read the memory. The
+    # Host check alone does not stop a remote client that sends "Host: localhost".
+    if not os.environ.get("UPII_API_KEY"):
+        exposed = [h for h in env_allowed_hosts() if not is_loopback_host(h)]
+        if not is_loopback_host(host):
+            console.print(f"[red]Refusing to serve on {host} without UPII_API_KEY:[/red] anyone who can "
+                          "reach this port could read your memory. Set UPII_API_KEY, or bind to 127.0.0.1.")
+            raise typer.Exit(code=1)
+        if exposed:
+            console.print(f"[red]Refusing to serve without UPII_API_KEY while UPII_ALLOWED_HOSTS lets "
+                          f"other hosts in ({', '.join(exposed)}).[/red] Set UPII_API_KEY, or list only "
+                          "loopback names.")
+            raise typer.Exit(code=1)
+
     root = use_data_dir(data_dir or os.getcwd())
 
     extra_hosts = []
-    if host not in LOOPBACK_HOSTS:
+    if not is_loopback_host(host):
         if host not in ("0.0.0.0", "::"):
             extra_hosts.append(host)
         else:
             console.print("[yellow]Bound to all interfaces: list the hostnames clients will use in "
                           "UPII_ALLOWED_HOSTS, or their requests are rejected.[/yellow]")
-        if not os.environ.get("UPII_API_KEY"):
-            console.print(f"[bold yellow]Warning:[/bold yellow] serving on {host} without UPII_API_KEY. "
-                          "Anyone who can reach this port can read your memory.")
 
     console.print(f"[bold green]UPII API[/bold green] on http://{host}:{port}  "
                   f"(API key: {'on' if os.environ.get('UPII_API_KEY') else 'off'}, "
