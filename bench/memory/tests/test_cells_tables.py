@@ -395,55 +395,35 @@ def test_tables_refuses_several_gaps_at_once(tmp_path, capsys):
         elif r.name == "upii-tuned":
             del s["metrics"]["budget_1000"]["overall"]["accuracy"]
             (r / "summary.json").write_text(json.dumps(s))
-    # Remove mem0_oss from the run list so it shows as missing config too
-    kept = [r for r in runs if r.name != "mem0_oss"]
+    # Leave the Mem0 run out, so its configuration is missing too
+    kept = [r for r in runs if r.name != "mem0"]
+    assert len(kept) == len(runs) - 1
     out = tmp_path / "tables.md"
     rc = tables.main(["--benchmark", "locomo", "--out", str(out), *map(str, kept)])
     assert rc == 2 and not out.exists()
-    err = capsys.readouterr().err
-    assert "vector / budget_8000" in err or "budget_8000" in err
-    assert "upii: tuned" in err and "accuracy not recorded" in err
+    gaps = [line.strip() for line in capsys.readouterr().err.splitlines()
+            if line.strip().startswith("- ")]
+    assert gaps == ["- vector / budget_8000: cell not in the run",
+                    "- mem0_oss: no run",
+                    "- upii: tuned / budget_1000: accuracy not recorded"], gaps
 
 
 # -- select_within_budget fix (T-095 item 6) -------------------------------------
 
-import pytest  # noqa: E402
+def test_select_within_budget_does_not_assume_growing_counts():
+    # tokens_of(k) values for k = 0, 1, 2, ...: block counts that do not grow with k.
+    for counts, available, expected in (([0, 12, 8, 9], 3, 0),  # the QA example
+                                        ([0, 12, 8, 9, 9], 4, 0),
+                                        ([0, 4, 9, 3, 20], 4, 3)):
+        got = runner.select_within_budget(available, 10, lambda k, c=counts: c[k])
+        assert got == expected, (counts, got)
 
 
-def test_select_within_budget_nonmonotone_qa_example():
-    """Item 6+test: non-monotone counts must use forward walk, not bisection.
-
-    QA example: available=4, budget=10, per-item counts=[0,12,8,9].
-    Forward walk: stop at first item whose cumulative total exceeds budget.
-    With items [0,12,8,9] as PER-ITEM sizes (cumulative [0,0,12,20,29]):
-    k=1 → cum=0 ≤ 10 → count it; k=2 → cum=12 > 10 → stop → return 1.
-
-    But the harness tokens_of(k) is cumulative: it sums sizes[0..k-1].
-    So with per-item [0,12,8,9], cumulative = [0, 0, 12, 20, 29].
-    select_within_budget(4, 10, tokens_of): first k where cum[k]>10 → k=2.
-    But the *item* at rank 2 has size 12 which alone exceeds budget 10.
-
-    Actually: the QA comment says [0,12,8,9] as per-item raw sizes.
-    tokens_of(1) = 0 (first item), tokens_of(2) = 0+12 = 12 (>10).
-    So select returns 1 (one item fits: the one with size 0).
-
-    Wait — the original QA bug report says it returned 3, not 0.
-    The harness uses cumulative sums from items in rank order.
-    This test verifies forward-walk behavior vs bisection on non-monotone data.
-    """
-    # Use runner (already imported via sys.path) instead of package import.
-    # Simulate cumulative tokens_of(k) = sum of per-item sizes[:k].
-    items_sizes = [0, 12, 8, 9]  # QA example: non-monotone per-item sizes
-    cum = [0]
-    for s in items_sizes:
-        cum.append(cum[-1] + s)  # [0, 0, 12, 20, 29]
-
-    def tokens_of(k):
-        return cum[k] if k <= len(cum) - 1 else cum[-1]
-
-    result = runner.select_within_budget(4, 10, tokens_of)
-    # Forward walk: cum[1]=0≤10→k=1; cum[2]=12>10→stop → return 1.
-    assert result == 1, f"expected 1 (one item with size 0 fits), got {result}"
+def test_select_within_budget_asks_only_up_to_the_first_misfit():
+    asked = []
+    counts = [0, 4, 9, 30, 1, 1]
+    runner.select_within_budget(5, 10, lambda k: asked.append(k) or counts[k])
+    assert asked == [1, 2, 3]
 
 
 def test_select_within_budget_normal_growing_counts():

@@ -5,8 +5,8 @@ Reads each run folder that run.py wrote (summary.json, raw/*.json, REPORT.md) an
 LoCoMo, the paper-judge re-grade of every cell (regrade.py --cutoff <cell>). Writes one
 Markdown file with:
 
-- every configuration and every cell: full history / no_context (unbudgeted references), no
-  context, plain vector, Mem0 at every context budget plus its original-cutoff cell, and
+- every configuration and every cell: full history and no context (both unbudgeted),
+  plain vector, Mem0 at every context budget plus its original-cutoff cell, and
   the upii rows "no threshold", "shipped (0.20)" (headline budget only) and "tuned";
 - overall accuracy with a bootstrap 95% interval over questions, prompt tokens per
   answer, retrieval time (p50 and p95) and a link to each run's report;

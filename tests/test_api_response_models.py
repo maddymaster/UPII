@@ -531,31 +531,44 @@ def test_deep_response_key_is_sanitized():
         f"deep 'response' kept at index {response_indices}: {result}"
 
 
-def test_response_location_failure_does_not_leak(env, caplog):
-    """Item 1+4: if _response_location raises inside the handler, log must have no values.
-
-    Current behavior: the exception text (which may contain request/response data) can leak.
-    Fix: wrap in try/except; on failure, log a fixed message and return a safe default.
-    """
+def _location_failure(env, caplog, breaker):
     import logging
 
     tmp, monkeypatch = env
     _setup(tmp, monkeypatch)
-    _break_scores(monkeypatch)  # triggers ResponseValidationError → _response_mismatch
+    breaker(monkeypatch)  # puts SECRETVALUE into the failing loc
 
-    def bad_location(loc, model):  # noqa: U0
+    def bad_location(loc, model):
         raise RuntimeError("corrupted location")
 
     with patch("upii.api.server._response_location", bad_location):
-        app = create_app()
         caplog.set_level(logging.DEBUG)
-        resp = TestClient(app, base_url=BASE_URL).post("/search", json={"query": "alpha"})
-        assert resp.status_code == 500
+        return TestClient(create_app(), base_url=BASE_URL).post(
+            "/search", json={"query": "alpha", "limit": 1})
 
+
+@pytest.mark.parametrize("breaker", [_break_weights_with_key, _break_scores_with_key])
+def test_location_helper_failure_logs_no_values_and_no_traceback(env, caplog, breaker):
+    """Items 1 and 4: if _response_location raises, the log gets a fixed line only.
+
+    The raw loc holds the secret dict key, and the helper's exception is chained to the
+    validation error, so a traceback would carry the failing values too.
+    """
+    import logging
+
+    resp = _location_failure(env, caplog, breaker)
+    assert resp.status_code == 500
     body = resp.json()
     server.ErrorBody.model_validate(body)
-    # Body shape must stay a generic 500 (no request/response values leaked)
     assert body["error"] == "internal_error"
-    logged = "\n".join(r.getMessage() for r in caplog.records)
-    assert SECRET not in logged and SECRETVALUE not in logged
-
+    assert body["detail"].startswith(
+        "Response did not match its declared model at: <location> (ref: ")
+    assert SECRETVALUE not in resp.text
+    for r in caplog.records:  # the message and any traceback
+        text = r.getMessage()
+        if r.exc_info:
+            text += logging.Formatter().formatException(r.exc_info)
+        assert SECRETVALUE not in text and SECRET not in text, r.getMessage()
+    api = [r for r in caplog.records if r.name == "upii.api"]
+    assert api and not any(r.exc_info for r in api)
+    assert any("Could not work out a field location" in r.getMessage() for r in api)
