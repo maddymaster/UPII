@@ -11,10 +11,12 @@ Rules that apply to every endpoint:
   `null`.
 - A response never has keys that are not listed here: the models refuse unknown keys.
 - Every error, from any endpoint, is `{"error": "<code>", "detail": "<text>"}` with a 4xx
-  or 5xx status; both fields are strings. Only 422 is declared in the contract, as
-  `ErrorBody`, on every endpoint that takes a body, query or path parameter. Its `error` is
-  `validation_error` (the request failed validation; `detail` lists the failing fields) or,
-  on `POST /ingest`, `no_supported_files`. Other error statuses are not declared yet.
+  or 5xx status; both fields are strings. Every endpoint declares its non-200/422 statuses
+  via FastAPI's ``responses`` parameter (400, 401, 404, 405, 409, 503), and the openapi.json
+  spec includes these declarations resolved to the ``ErrorBody`` schema. Statuses not on a
+  route are omitted from that route's declaration. Its ``error`` field is
+  `validation_error` (the request failed validation; ``detail`` lists the failing fields) or,
+  on `POST /ingest`, `no_supported_files`.
 - If a response ever fails its own model (a server bug), the reply is
   `500 {"error": "internal_error", "detail": "Response did not match its declared model at: <locations>"}`.
   It names field locations only (for example `response.results.0.scores.fused`), never the

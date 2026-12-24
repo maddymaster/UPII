@@ -252,7 +252,7 @@ AUDIT_DETAILS = [
     ("[1, 2]", [1, 2]),
     ('"text"', "text"),
     ('{"k": "v"}', {"k": "v"}),
-    ("", {}),
+    ("", {}),  # empty string: json.loads("") fails → returns {} (matches main)
 ]
 
 
