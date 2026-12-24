@@ -356,6 +356,8 @@ def test_error_declarations_are_active():
         ("GET", "/inbox"),
         ("GET", "/sources"),
         ("GET", "/audit?limit=10"),
+        # --- 401 on POST /ingest without key ---
+        ("POST", "/ingest [401]"),
         # --- 400 on all routes (invalid host) ---
         ("GET", "/health [400]"),
         ("POST", "/ingest [400]"),
@@ -401,6 +403,13 @@ def test_error_declarations_are_active():
 
     _check_declaration(spec, "/ask", "post", 401)
     _check_declaration(spec, "/ingest/jobs/{job_id}", "get", 401)
+
+    # --- POST /ingest: live 401 without key + declaration check ---
+    # This covers the single route x status that was not checked above.
+    resp = client_no_key.post("/ingest", json={"path": "/tmp"})
+    assert resp.status_code == 401, f"POST /ingest no key: expected 401, got {resp.status_code}"
+    _validate_error(resp, spec)
+    _check_declaration(spec, "/ingest", "post", 401)
 
     # --- All remaining declared statuses (must exist in spec even if hard to trigger via HTTP) ---
     # POST /ingest
