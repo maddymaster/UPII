@@ -21,7 +21,6 @@ import pathlib
 import sys
 import subprocess as _subprocess
 import tempfile
-import time as _time_module
 
 import numpy as np
 import pytest
@@ -326,44 +325,48 @@ def test_disabled_serve_stderr_not_stdout(seeded, tmp_path):
 
 
 def test_import_error_path_on_stderr(seeded, tmp_path):
-    """ImportError when upii.mcp.server cannot be imported → error on stderr.
+    """MCP enabled but upii.mcp.server fails to import -> serve() ImportError handler
+    (cli.py lines 26-30) prints the actionable install message on stderr, stdout stays
+    empty, and the process exits nonzero.
 
-    Exercises the serve() ImportError handler at cli.py lines 26-30 by writing a helper script
-    that imports serve(), patches sys.modules['upii.mcp.server'] = None (PEP 302), then calls
-    it so the try/except inside serve() catches ModuleNotFoundError and exits nonzero.
-
-    Note: PEP 302's sys.modules[...]=None produces a generic "import halted" message that
-    differs from a real pip install failure. Reaching this handler with the actionable
-    'pip install "upii[mcp]"' message would require mocking importlib.metadata or the actual
-    package metadata, which is not worth the fragility for a subprocess test.  The important
-    assertion here is: nonzero exit + stderr has something actionable, stdout is empty.
+    A stub upii.mcp.server module is placed in sys.modules whose __getattr__ raises the
+    same ImportError that server.py raises when the optional mcp dependency is missing,
+    then the real CLI is run as 'upii mcp serve'.
     """
     # Write an enabled mcp.yaml so serve() passes the config check and attempts the import.
     from upii.mcp.config import MCPConfig
     cfg = MCPConfig(enabled=True)
     cfg.save(str(tmp_path / "mcp.yaml"))
 
-    helper = tmp_path / "serve_stub.py"
-    helper.write_text(
-        "import sys, os\n"
-        "sys.path.insert(0, %(src)r)\n"
-        "os.environ['UPII_CONFIG_DIR'] = '%(cfg)s'\n"
-        "from upii.mcp.cli import serve\n"
-        "sys.modules['upii.mcp.server'] = None\n"
-        "try:\n    serve()\nexcept SystemExit:\n    pass\n" % {"src": _SRC_ROOT, "cfg": tmp_path}
-    )
+    snippet = "\n".join([
+        "import sys, types",
+        "stub = types.ModuleType('upii.mcp.server')",
+        "def _missing(name):",
+        "    raise ImportError(",
+        "        \"The MCP server needs the optional 'mcp' dependency group. \"",
+        "        'Install it with: pip install \"upii[mcp]\"'",
+        "    )",
+        "stub.__getattr__ = _missing",
+        "sys.modules['upii.mcp.server'] = stub",
+        "sys.argv = ['upii', 'mcp', 'serve']",
+        "from upii.cli import app",
+        "app()",
+    ])
     proc = _subprocess.run(
-        [sys.executable, str(helper)],
+        [sys.executable, "-c", snippet],
         cwd=tmp_path,
         capture_output=True,
-        timeout=10,
+        timeout=30,
+        env=_subprocess_env(),
     )
 
     assert proc.returncode != 0
     assert proc.stdout.strip() == b""
-    # The handler prints the ImportError text to stderr; confirm it's not empty.
     err_text = proc.stderr.decode("utf-8", errors="replace")
-    assert len(err_text) > 0, f"Expected error on stderr; got={err_text[:500]}"
+    assert "pip" in err_text and "install" in err_text and "dependency group" in err_text, (
+        f"Expected install message on stderr; got={err_text[:500]}"
+    )
+    assert "Traceback" not in err_text, f"Unexpected traceback on stderr; got={err_text[:500]}"
 
 
 def test_enabled_stdio_initialization(seeded, tmp_path, monkeypatch):
