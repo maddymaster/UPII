@@ -19,6 +19,11 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
         python-version: ["3.10", "3.11", "3.12"]
+        # Hosted macOS arm64 runners are capacity-limited (jobs were cancelled "not acquired").
+        # One macOS cell keeps macOS coverage; Linux and Windows cover the other versions.
+        exclude:
+          - { os: macos-latest, python-version: "3.10" }
+          - { os: macos-latest, python-version: "3.11" }
 
     env:
       # Keep the embedding-model cache inside the workspace so one cache path
