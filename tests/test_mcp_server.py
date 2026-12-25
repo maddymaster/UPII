@@ -198,6 +198,92 @@ def test_ask_variant_abstention(seeded, monkeypatch):
     assert obj["answer"] == NOT_FOUND_MESSAGE
 
 
+def test_ask_no_hits_not_found(seeded):
+    """No search hits → early return with found=False, model=null (never calls LLM)."""
+    class _EmptyEngine:
+        def search(self, query, time_filter=None, limit=5, weights=None, min_similarity=None):
+            return []
+
+    svc = _service()
+    svc._search_engine = _EmptyEngine()
+    server = build_server(service=svc)
+    result, _ = _run(_call(server, "upii_ask", {"question": "what is alpha?"}))
+    assert result.isError is False
+    obj = _parse_obj(result)
+    assert obj["found"] is False
+    assert obj["citations"] == []
+    assert obj["model"] is None
+    from upii.analysis.llm import NOT_FOUND_MESSAGE
+    assert obj["answer"] == NOT_FOUND_MESSAGE
+
+
+def test_ask_mock_fallback_injected_llm(seeded):
+    """Chunks found (via seeded corpus) but injected LLM reports mock provider.
+
+    Verifies that when the MCPService detects model.provider='mock' after
+    self.llm.answer(), it returns found=False with an actionable message —
+    without ever calling ollama. This tests the detection logic itself,
+    independent of LocalLLM internals.
+    """
+    class _MockLLM:
+        model = "llama3.2"
+
+        def answer(self, question, chunks):
+            from upii.analysis.llm import Answer
+            return Answer(text="fallback", found=False, cited=[], usage=None, reask=None)
+
+        def model_info(self):
+            return {"name": "mock", "provider": "mock", "backend": "local"}
+
+    svc = _service()
+    svc._llm = _MockLLM()
+    server = build_server(service=svc)
+    result, _ = _run(_call(server, "upii_ask", {"question": "what is alpha?"}))
+    assert result.isError is False
+    obj = _parse_obj(result)
+    assert obj["found"] is False
+    assert obj["citations"] == []
+    assert obj["usage"] is None
+    assert obj["model"]["provider"] == "mock"
+    assert "could not be reached" in obj["answer"]
+    assert "llama3.2" in obj["answer"]
+
+
+def test_ask_mock_fallback_real_ollama_list_rasing(seeded, monkeypatch):
+    """Real LocalLLM: ollama.list raises (Ollama unreachable) → mock path."""
+    monkeypatch.setattr("upii.analysis.llm.ollama.list",
+                        lambda: (_ for _ in ()).throw(Exception("connection refused")))
+    svc2 = _service()
+    server2 = build_server(service=svc2)
+    result2, _ = _run(_call(server2, "upii_ask", {"question": "what is alpha?"}))
+    assert result2.isError is False
+    obj2 = _parse_obj(result2)
+    assert obj2["found"] is False
+    assert obj2["citations"] == []
+    assert obj2["usage"] is None
+    assert obj2["model"]["provider"] == "mock"
+    assert "could not be reached" in obj2["answer"]
+
+
+def test_ask_mock_fallback_real_ollama_list_empty_generate_raises(seeded, monkeypatch):
+    """Real LocalLLM: ollama.list returns empty + ollama.generate raises (model not pulled)."""
+    monkeypatch.setattr("upii.analysis.llm.ollama.list", lambda: {"models": []})
+    monkeypatch.setattr(
+        "upii.analysis.llm.ollama.generate",
+        lambda **_: (_ for _ in ()).throw(Exception("model not found")),
+    )
+    svc2 = _service()
+    server2 = build_server(service=svc2)
+    result2, _ = _run(_call(server2, "upii_ask", {"question": "what is alpha?"}))
+    assert result2.isError is False
+    obj2 = _parse_obj(result2)
+    assert obj2["found"] is False
+    assert obj2["citations"] == []
+    assert obj2["usage"] is None
+    assert obj2["model"]["provider"] == "mock"
+    assert "could not be reached" in obj2["answer"]
+
+
 def test_list_sources_happy_path(seeded):
     server = build_server(service=_service())
     result, _ = _run(_call(server, "upii_list_sources"))

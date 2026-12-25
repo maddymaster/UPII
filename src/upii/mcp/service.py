@@ -199,6 +199,16 @@ class MCPService:
         ]
         answer = self.llm.answer(question, chunks)
         self._log("upii_ask", question, [r["chunk_id"] for r in results])
+        # Detect mock fallback: model unavailable but chunks existed.
+        mock_info = self.llm.model_info()
+        if mock_info and mock_info.get("provider") == "mock":
+            return {
+                "answer": f"The configured model could not be reached. Check that Ollama is running locally and the model '{getattr(self.llm, 'model', 'unknown')}' is pulled (try `ollama pull {getattr(self.llm, 'model', 'unknown')}`).",
+                "found": False,
+                "model": mock_info,
+                "citations": [],
+                "usage": None,
+            }
         cited = [results[n - 1] for n in answer.cited] if answer.found else []
         return {
             "answer": answer.text,
