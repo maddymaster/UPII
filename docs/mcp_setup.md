@@ -16,6 +16,19 @@ as three **read-only** tools:
 It runs on **stdio** (no ports, no network), in-process against your existing
 UPII index. It is **off by default** and consent-gated.
 
+## 0. Prerequisites
+
+Before setting up the MCP server, make sure your answer model is available locally:
+
+- Run `ollama pull llama3.2` if you are using the default `llm_model`, or set
+  `llm_model` in your `.upii_config.yaml` to a model that **is already pulled**
+  (e.g. `qwen3.8:27b`).
+- If Ollama is not running, or the configured model does not exist in the local
+  library, `upii_ask` silently falls back to a deterministic mock answer with
+  `model.provider == "mock"` and empty citations. Verify your answers before
+  trusting them: check the `model.provider` field in the tool result — if it says
+  `"mock"`, the server could not reach an LLM and used the built-in fallback.
+
 ## 1. Install
 
 The server needs the optional `mcp` dependency group:
@@ -42,9 +55,27 @@ upii mcp serve
 ## 3. Point your client at it
 
 All three clients spawn the same local command. Use the **same working directory
-as your UPII index** (where `upii.db` lives) so the server finds your memory —
-either `cd` there before launching the client, or make the command an absolute
-path with a `cwd`.
+as your UPII index** (where `upii.db` lives) so the server finds your memory.
+Two facts you need to know before configuring:
+
+1. **Both Claude Code and Mac Claude Desktop were found to ignore `"cwd"`** in the
+   client config (Claude Code CLI 2.1.357; H-120, T-013). Using only `cwd` will
+   leave the server running in whatever folder your client launched from — it may
+   not find your workspace's `mcp.yaml`.
+2. **A bare `upii` is resolved on PATH** and can start a different install on a
+   machine with several UPII checkouts (F6). Always use the **absolute path** to
+   your venv's `upii`.
+
+The recommended config uses `/bin/sh` + `cd` + `exec` so every client starts in
+your workspace regardless of whether it honours `"cwd"`:
+
+```
+"command": "/bin/sh",
+"args": ["-c", "cd '/absolute/path/to/your/upii/workspace' && exec '/absolute/path/to/your/venv/bin/upii' mcp serve"],
+```
+
+If your path contains a single quote, escape it with `'\\''` (close-quote,
+backslash-single-quote, open-quote) inside the `cd` and before `exec`.
 
 ### Claude Desktop
 
@@ -56,9 +87,8 @@ Windows: `%APPDATA%\Claude\claude_desktop_config.json`):
 {
   "mcpServers": {
     "upii": {
-      "command": "upii",
-      "args": ["mcp", "serve"],
-      "cwd": "/absolute/path/to/your/upii/workspace"
+      "command": "/bin/sh",
+      "args": ["-c", "cd '/absolute/path/to/your/upii/workspace' && exec '/absolute/path/to/your/venv/bin/upii' mcp serve"]
     }
   }
 }
@@ -69,10 +99,11 @@ Restart Claude Desktop. The `upii_*` tools appear in the tool menu.
 ### Claude Code
 
 ```bash
-claude mcp add upii -- upii mcp serve
+claude mcp add upii -- /absolute/path/to/your/venv/bin/upii mcp serve
 ```
 
-Or add the same `mcpServers` block to `.mcp.json` / your Claude Code settings.
+Or add the same `mcpServers` block (with `/bin/sh`, `cd`, and `exec`) to
+`.mcp.json` / your Claude Code settings.
 
 ### Cursor
 
@@ -82,9 +113,8 @@ Add to `~/.cursor/mcp.json` (or the project's `.cursor/mcp.json`):
 {
   "mcpServers": {
     "upii": {
-      "command": "upii",
-      "args": ["mcp", "serve"],
-      "cwd": "/absolute/path/to/your/upii/workspace"
+      "command": "/bin/sh",
+      "args": ["-c", "cd '/absolute/path/to/your/upii/workspace' && exec '/absolute/path/to/your/venv/bin/upii' mcp serve"]
     }
   }
 }
@@ -114,7 +144,10 @@ max_chunks_per_call: 12     # hard ceiling on chunks any single call can return
 - **Ambient consent respected.** A source disabled in `upii sources` is invisible
   to MCP too.
 - **Local egress audit.** Every tool call is logged on-device (timestamp, tool,
-  query, returned chunk ids). Review it with `upii metrics show`.
+  query, chunk ids). For `upii_search`, the logged chunk ids are the chunks
+  returned by that call; for `upii_ask`, they are the retrieved chunks given to
+  the answer model — which may include chunks the answer does not cite, so the
+  count can differ from the citations in the result. Review it with `upii metrics show`.
 
 > You can also put an `mcp:` block in `.upii_config.yaml`; UPII tolerates it, but
 > `upii mcp enable/disable` persist to the dedicated `mcp.yaml`, which is the
@@ -126,3 +159,8 @@ With the server enabled and your client configured, ask your assistant something
 only your notes would know — e.g. *"Using UPII, what did I decide about Project
 Alpha?"* The client calls `upii_search` / `upii_ask`, and the answer comes back
 with citations to your own files. Turn your wifi off first to prove it's local.
+
+> Note: `upii mcp serve` writes **upii.log** in the folder it starts in (the
+> working directory set by your client). If your client ignores `"cwd"`, expect
+> the log wherever that client launches from — typically its own launch folder,
+> not your workspace.
