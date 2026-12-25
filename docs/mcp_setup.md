@@ -58,24 +58,31 @@ All three clients spawn the same local command. Use the **same working directory
 as your UPII index** (where `upii.db` lives) so the server finds your memory.
 Two facts you need to know before configuring:
 
-1. **Both Claude Code and Mac Claude Desktop were found to ignore `"cwd"`** in the
-   client config (Claude Code CLI 2.1.357; H-120, T-013). Using only `cwd` will
+1. **Both Claude Code and Claude Desktop on macOS were found to ignore `"cwd"`** in the
+   client config. Using only `cwd` will
    leave the server running in whatever folder your client launched from — it may
    not find your workspace's `mcp.yaml`.
 2. **A bare `upii` is resolved on PATH** and can start a different install on a
-   machine with several UPII checkouts (F6). Always use the **absolute path** to
+   machine with several UPII installations. Always use the **absolute path** to
    your venv's `upii`.
 
-The recommended config uses `/bin/sh` + `cd` + `exec` so every client starts in
-your workspace regardless of whether it honours `"cwd"`:
+On **POSIX systems (macOS and Linux)**, the recommended config uses `/bin/sh` +
+`cd` + `exec` so the server starts in your workspace regardless of whether the
+client honours `"cwd"`:
 
 ```
 "command": "/bin/sh",
 "args": ["-c", "cd '/absolute/path/to/your/upii/workspace' && exec '/absolute/path/to/your/venv/bin/upii' mcp serve"],
 ```
 
-If your path contains a single quote, escape it with `'\\''` (close-quote,
+If your path contains a single quote, escape it with `'\''` (close-quote,
 backslash-single-quote, open-quote) inside the `cd` and before `exec`.
+
+**Windows:** `/bin/sh` is not available on Windows, so do not use the form above
+there. Set `command` to the absolute path of your virtual environment's
+`upii.exe` (for example `C:\path\to\venv\Scripts\upii.exe`; in JSON each
+backslash is written as `\\`) and set `cwd` to your workspace folder. This
+Windows setup has not been tested here.
 
 ### Claude Desktop
 
