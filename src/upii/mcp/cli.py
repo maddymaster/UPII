@@ -11,6 +11,7 @@ from upii.mcp.config import MCPConfig
 
 mcp_app = typer.Typer(help="Local MCP server: expose UPII memory to MCP clients (read-only).")
 console = Console()
+err_console = Console(stderr=True)
 
 
 @mcp_app.command()
@@ -18,7 +19,7 @@ def serve():
     """Run the MCP server on stdio (blocks). Configure your client to spawn this."""
     cfg = MCPConfig.load()
     if not cfg.enabled:
-        console.print(
+        err_console.print(
             "[red]MCP server is disabled.[/red] Run [bold]upii mcp enable[/bold] first "
             "(it is off by default)."
         )
@@ -26,7 +27,7 @@ def serve():
     try:
         from upii.mcp.server import serve as _serve
     except ImportError as e:
-        console.print(f"[red]{e}[/red]")
+        err_console.print(f"[red]{e}[/red]")
         raise typer.Exit(code=1)
     _serve(mcp_config=cfg)
 

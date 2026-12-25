@@ -16,6 +16,11 @@ plus: local call logging.
 """
 import asyncio
 import json
+import os
+import pathlib
+import sys
+import subprocess as _subprocess
+import tempfile
 
 import numpy as np
 import pytest
@@ -282,6 +287,153 @@ def test_ask_mock_fallback_real_ollama_list_empty_generate_raises(seeded, monkey
     assert obj2["usage"] is None
     assert obj2["model"]["provider"] == "mock"
     assert "could not be reached" in obj2["answer"]
+
+
+# --- F4: disabled MCP diagnostics on stderr (not stdout) -------------------
+_SRC_ROOT = str(pathlib.Path(__file__).resolve().parent.parent / "src")
+
+
+
+def _subprocess_env(extra: dict | None = None) -> dict:
+    """Return subprocess env with PYTHONPATH pointing at the worktree src."""
+    import os as _os
+    env = {**_os.environ}
+    if "PYTHONPATH" in env:
+        env["PYTHONPATH"] = _os.pathsep.join([_SRC_ROOT, env["PYTHONPATH"]])
+    else:
+        env["PYTHONPATH"] = _SRC_ROOT
+    if extra:
+        env.update(extra)
+    return env
+
+
+def test_disabled_serve_stderr_not_stdout(seeded, tmp_path):
+    """MCP disabled → exit nonzero, refusal text on stderr mentioning 'upii mcp enable',
+    stdout empty. (H-120 F4.)"""
+    # No mcp.yaml written → config defaults to enabled=False
+    proc = _subprocess.run(
+        [sys.executable, "-m", "upii.cli", "mcp", "serve"],
+        cwd=tmp_path,
+        capture_output=True,
+        timeout=10,
+        env=_subprocess_env(),
+    )
+
+    assert proc.returncode != 0
+    assert proc.stdout.strip() == b""
+    assert b"upii mcp enable" in proc.stderr
+
+
+def test_import_error_path_on_stderr(seeded, tmp_path):
+    """MCP enabled but upii.mcp.server fails to import -> serve() ImportError handler
+    (cli.py lines 26-30) prints the actionable install message on stderr, stdout stays
+    empty, and the process exits nonzero.
+
+    A stub upii.mcp.server module is placed in sys.modules whose __getattr__ raises the
+    same ImportError that server.py raises when the optional mcp dependency is missing,
+    then the real CLI is run as 'upii mcp serve'.
+    """
+    # Write an enabled mcp.yaml so serve() passes the config check and attempts the import.
+    from upii.mcp.config import MCPConfig
+    cfg = MCPConfig(enabled=True)
+    cfg.save(str(tmp_path / "mcp.yaml"))
+
+    snippet = "\n".join([
+        "import sys, types",
+        "stub = types.ModuleType('upii.mcp.server')",
+        "def _missing(name):",
+        "    raise ImportError(",
+        "        \"The MCP server needs the optional 'mcp' dependency group. \"",
+        "        'Install it with: pip install \"upii[mcp]\"'",
+        "    )",
+        "stub.__getattr__ = _missing",
+        "sys.modules['upii.mcp.server'] = stub",
+        "sys.argv = ['upii', 'mcp', 'serve']",
+        "from upii.cli import app",
+        "app()",
+    ])
+    proc = _subprocess.run(
+        [sys.executable, "-c", snippet],
+        cwd=tmp_path,
+        capture_output=True,
+        timeout=30,
+        env=_subprocess_env(),
+    )
+
+    assert proc.returncode != 0
+    assert proc.stdout.strip() == b""
+    err_text = proc.stderr.decode("utf-8", errors="replace")
+    assert "pip" in err_text and "install" in err_text and "dependency group" in err_text, (
+        f"Expected install message on stderr; got={err_text[:500]}"
+    )
+    assert "Traceback" not in err_text, f"Unexpected traceback on stderr; got={err_text[:500]}"
+
+
+def test_enabled_stdio_initialization(seeded, tmp_path, monkeypatch):
+    """Enabled MCP: start the real 'upii mcp serve' process with MCP enabled,
+    send initialize over stdin, get a valid MCP initialize response on stdout."""
+    # Point config at tmp_path so all DB/files live in this temp dir.
+    monkeypatch.setattr(config, "db_path", str(tmp_path / "upii.db"))
+    monkeypatch.setattr(config, "vector_store_path", str(tmp_path / "vectors"))
+
+    # Seed the DB in this temp directory (must init tables first).
+    db = DB()
+    db.init_db()
+    _seed_corpus(db)
+
+    # Write enabled mcp.yaml next to the DB.
+    from upii.mcp.config import MCPConfig
+    cfg = MCPConfig(enabled=True)
+    cfg.expose_sources = "all"
+    mcp_cfg_path = tmp_path / "mcp.yaml"
+    cfg.save(str(mcp_cfg_path))
+
+    # The subprocess needs:  (1) the venv Python (has mcp package),
+    #   (2) PYTHONPATH pointing at worktree src,  (3) UPII_CONFIG_DIR so core Config
+    #   reads from tmp_path, which puts db_path="upii.db" (relative to cwd).
+    env = {
+        **os.environ,
+        "PYTHONPATH": _SRC_ROOT,
+        "UPII_CONFIG_DIR": str(tmp_path),
+    }
+
+    proc = _subprocess.Popen(
+        [sys.executable, "-m", "upii.cli", "mcp", "serve"],
+        cwd=tmp_path,
+        stdin=_subprocess.PIPE, stdout=_subprocess.PIPE, stderr=_subprocess.PIPE,
+        env=env,
+    )
+
+    init_msg = json.dumps({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-01-20", "capabilities": {},
+            "clientInfo": {"name": "test", "version": "0.0.1"},
+        },
+    })
+    init_notif = json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+    init_payload = (init_msg + "\n" + init_notif + "\n").encode()
+
+    # Use communicate with timeout for Windows compatibility (no select.select on pipes).
+    stdout, stderr = proc.communicate(input=init_payload, timeout=10)
+
+    text = stdout.decode("utf-8", errors="replace")
+    assert "jsonrpc" in text, (
+        f"MCP initialize response not found on stdout; got={text[:400]}; "
+        f"stderr={stderr.decode(errors='replace')[:400]}"
+    )
+
+
+def test_fresh_config_disabled_by_default():
+    """A fresh/absent MCP config is disabled by default (explicit opt-in preserved)."""
+    import tempfile
+
+    td = tempfile.mkdtemp()
+    from upii.mcp.config import MCPConfig
+
+    cfg = MCPConfig.load(f"{td}/absent.yaml")
+    assert cfg.enabled is False
 
 
 def test_list_sources_happy_path(seeded):
