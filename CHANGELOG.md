@@ -14,6 +14,8 @@ Versions remain `0.x` until signed installers ship as `v1.0.0`.
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-25
+
 ### Added
 
 - `bench/memory`: the pre-registered dev/test split and threshold tuning. LoCoMo conversations 0-2
@@ -164,6 +166,10 @@ Versions remain `0.x` until signed installers ship as `v1.0.0`.
 - `upii doctor` staging integrity check (T-103): flags pending non-delete inbox events
   that have no matching `staging_docs` row as orphaned, returns a remediation hint;
   preserves T-043 — no sentence_transformers, huggingface_hub or torch imported.
+- Vector store `run_maintenance()` (T-082): LanceDB compaction and old-version cleanup.
+  Default keeps a 5-minute grace period so in-progress reads can finish; `offline=True`
+  removes every old version at once. `scripts/bench/scale_check.py` uses batched ingest.
+- First labelled citation question set: `eval/citation/questions.yaml` (T-021).
 
 ### Changed
 
@@ -265,6 +271,10 @@ Versions remain `0.x` until signed installers ship as `v1.0.0`.
   answers, mock replies and provider errors (Gemini errors, connection failures) are not
   re-asked. When a re-ask runs, `usage` is the total of both calls. The switch is the module
   constant `REASK_UNCITED` (a config setting is a follow-up).
+- `upii ask` / `model_info()` report a non-loopback Ollama host as `remote(<host>)`
+  instead of `local`. Loopback hosts (`localhost`, `127.0.0.0/8`, `::1`) and an
+  unspecified bind (`0.0.0.0`, `::`) stay `local`. A scheme and port in `OLLAMA_HOST`
+  are parsed (T-059).
 
 ### Removed
 
@@ -367,6 +377,27 @@ Versions remain `0.x` until signed installers ship as `v1.0.0`.
   macOS, Windows and Linux from `upii.spec`, runs `upii doctor` on each binary in an empty
   folder, and also runs on `workflow_dispatch` and on pull requests that touch the release
   files. Only a pushed `v*` tag creates a GitHub release.
+
+- MCP `upii_ask`: when relevant chunks are found but the configured model is unreachable
+  (Ollama not running, or the model is not pulled), the tool returns `found: false` with
+  an actionable message naming the model and suggesting `ollama pull`, and
+  `model.provider` is `"mock"`. It used to pass through the mock fallback text, which
+  could be mistaken for an answer. Response shape is unchanged. A not-found with no hits
+  still returns `model: null` (T-105).
+- `upii mcp serve` writes its disabled-server refusal and missing-`mcp`-package
+  diagnostic to stderr. Those messages used to go to stdout, which is the MCP JSON-RPC
+  channel, so a client saw a broken connection with no reason (T-106).
+
+### Docs
+
+- `docs/mcp_setup.md` (T-104): pull the configured answer model (default `llama3.2`);
+  use the absolute path to the venv `upii`; Claude Code and Claude Desktop on macOS
+  ignore `"cwd"`, so the recommended POSIX config uses `/bin/sh` + `cd` + `exec`;
+  audit wording is tool-specific (`upii_search` logs returned chunks, `upii_ask` logs
+  chunks sent to the answer model); `upii.log` is written in the folder the client
+  starts from.
+- `docs/TESTING.md` adds tester steps for the approval inbox (T-057).
+
 ## [0.9.1] - 2026-10-29
 
 ### Changed
@@ -802,7 +833,8 @@ Deterministic, reproducible, content-addressed ingestion.
 - `docs/phase2_reproducibility_audit.md` — non-determinism audit of the chunker
   and ingest path: seven findings, each with its resolution.
 
-[Unreleased]: https://github.com/maddymaster/UPII/compare/v0.9.1...HEAD
+[Unreleased]: https://github.com/maddymaster/UPII/compare/v0.10.0...HEAD
+[0.10.0]: https://github.com/maddymaster/UPII/compare/v0.9.1...v0.10.0
 [0.9.1]: https://github.com/maddymaster/UPII/compare/v0.9.0...v0.9.1
 [0.9.0]: https://github.com/maddymaster/UPII/compare/v0.8.1...v0.9.0
 [0.8.1]: https://github.com/maddymaster/UPII/compare/v0.8.0...v0.8.1
