@@ -2,7 +2,7 @@
 
 **Local-first memory for AI. Ingest your notes and documents, ask questions, and get answers that cite their sources. Your corpus stays on your device unless you choose a remote answer model.**
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://github.com/maddymaster/UPII/blob/main/LICENSE)
 [![Python 3.10–3.12](https://img.shields.io/badge/python-3.10%E2%80%933.12-blue.svg)](https://www.python.org/downloads/)
 
 A real run on the sample corpus in `demo_dataset/` (notes from an invented company), with a local model:
@@ -31,6 +31,43 @@ about 600 Kestrin hubs to monitor fridge temperatu…
 
 The wording of an answer varies from run to run; the sources come from your files.
 
+## Why we built UPII
+
+AI assistants and agents either lose context across sessions, or they ask teams to send private notes and documents to a third-party hosted service. Those hosted pipelines typically retrieve with opaque ranking and return answers with no provenance: you cannot see which file a claim came from, or whether the model guessed.
+
+UPII is an open-source, local-first, inspectable memory engine. It runs on your own machine by default: embeddings, the vector store, metadata, and the answer model stay on-device unless you explicitly choose a remote model.
+
+## How UPII is different from RAG
+
+A typical document-RAG pipeline is a stateless retrieve-then-generate step. Each query embeds the question, pulls the nearest chunks from an index, and asks a model to write an answer. The index is often rebuilt or hosted elsewhere; the next session starts from whatever that service still holds; citations, abstention, and consent are optional extras.
+
+UPII is a persistent, local-first memory layer. You ingest once into a folder on disk. Later questions, from the CLI, the overlay, MCP clients, or the local HTTP API, read that same store.
+
+| | Typical document RAG | UPII |
+|---|---|---|
+| Where it runs | Index and model are often remote services | Embeddings ([sentence-transformers](https://www.sbert.net/) MiniLM), vector store ([LanceDB](https://lancedb.com/)), metadata (SQLite), and the answer model ([Ollama](https://ollama.com)) run on-device by default |
+| Session lifetime | Retrieval is scoped to one request | Memory lives in the current folder (`upii.db`, `upii_vectors/`, `staging.db`) and is reused across sessions |
+| Ingestion | Chunk IDs are often assigned per run | Deterministic: `doc_id` and `chunk_id` are content-addressed; re-ingesting the same corpus reproduces the same hashes |
+| Chunk ownership | Chunk identity is usually independent of which file still holds the text | Each document keeps its own chunk row, keyed by `(chunk_id, doc_id)`. Identical text in two files stays isolated; editing or removing one file leaves the other intact |
+| Citations | The answer may omit the source file and passage | `upii ask` lists the file and the passage the answer cited. An uncited answer shows the closest passage, labelled as not cited. UPII never invents a citation |
+| Missing evidence | The model can answer from general knowledge | If no passage reaches `rag_min_similarity` (default `0.20`), or the model abstains, UPII says **Not found in your memory** |
+| Capture | New files are indexed as soon as they are seen | Ambient filesystem and calendar events wait in an approval inbox (`upii inbox`). Email bodies ingested from a `.mbox` file have sensitive fields redacted before they are stored |
+| Cost of an answer | Token counts and latency are not part of the retrieval contract | `upii ask`, MCP `upii_ask`, and HTTP `POST /ask` report input tokens, output tokens, and latency when a model ran |
+
+A remote LLM (Gemini) is optional, off by default, and used only when you set `llm_provider: remote`. The passages retrieved for a question are then sent to it.
+
+## How UPII helps AI agents run with better memory
+
+Coding assistants and other agents lose the previous session unless something outside the chat window holds it. UPII is that store, on the same machine.
+
+- **Claude Desktop, Claude Code, and Cursor** talk to UPII over MCP. Install the extra, enable the server, and point the client at `upii mcp serve`. The server is read-only, runs on stdio, and is off until you run `upii mcp enable`. It exposes `upii_search`, `upii_ask`, and `upii_list_sources`. `upii_ask` returns the answer, cited chunks (`chunk_id`, `doc_path`, `source`), the model, and a `usage` object (`input_tokens`, `output_tokens`, `latency_ms`). If nothing in memory answers the question, it returns `Not found in your memory.` with no citations.
+- **Any local process** can call the HTTP API from `upii serve` (`http://127.0.0.1:8765` by default). `POST /ask` returns `answer`, `found`, cited `sources`, `model`, and `usage`. `POST /search` returns ranked passages with document path, hashes, and scores.
+- **Scripts and terminals** use `upii ask`. The CLI prints `Answered by: …`, then `Tokens: N in, M out · T s`, then the cited files and passages.
+
+Because the store is a folder on disk, the next session of the same agent — or a different client pointed at the same folder — reads the same memory. Answers stay tied to files you ingested. When evidence is missing, the agent receives `Not found in your memory.` Token and latency counts on each answered call make the cost of that memory visible.
+
+Client setup, including the working-directory caveat for Claude Desktop and Claude Code, is in [docs/mcp_setup.md](https://github.com/maddymaster/UPII/blob/main/docs/mcp_setup.md).
+
 ## Status
 
 Early preview. The core capture, retrieval and ambient stack works and is tested, but
@@ -43,22 +80,37 @@ interfaces are still moving.
   boost a chunk that merely *mentions* a query entity over a better semantic match), so its
   fusion weight defaults to 0. Raise it per query with `upii ask --w-relational`.
 
-## Why UPII
+## Retrieval and capture details
 
-Most RAG and "second brain" tools upload your corpus to someone else's cloud and rent your own memory back to you. UPII inverts that:
-
-- **Local by default.** Embeddings ([sentence-transformers](https://www.sbert.net/) MiniLM), vector store ([LanceDB](https://lancedb.com/)), metadata (SQLite), and reasoning ([Ollama](https://ollama.com)) run on-device. A remote LLM (Gemini) is optional, off by default, and used only when you set `llm_provider: remote`; the passages retrieved for a question are then sent to it.
-- **Answers show their sources.** When the answer cites passages, `upii ask` lists them under *Sources used* with the file and the passage. When the model answers without citing anything, UPII shows the closest passage instead, labelled *Closest passage (not cited by the model)*, and never invents a citation. When nothing in memory answers the question, UPII says *Not found in your memory* rather than answering from general knowledge.
-- **Deterministic, reproducible memory.** Chunk IDs are a pure function of content + config. Re-ingesting the same corpus reproduces the same chunk hashes (`tests/test_chunk_determinism.py`). Citations stay stable across re-indexes; re-embedding is cache-safe.
-- **More than cosine similarity.** The Context Rehydrator is built to fuse three signals — semantic (vectors), temporal ("what was I working on last week"), and relational (a local knowledge graph of people, projects, orgs, populated on ingest) — into one ranked context window, with per-signal contributions visible via `upii ask --debug`. Retrieval is measured on a committed labelled set; [eval/README.md](eval/README.md) shows how to reproduce it with one command. The relational signal is weight-0 by default (see [Status](#status)).
-- **Consent-gated ambient capture.** A filesystem watcher keeps memory current, but sources are explicitly enabled and ambient events pass through an approval inbox before entering durable memory.
+- **More than cosine similarity.** The Context Rehydrator is built to fuse three signals — semantic (vectors), temporal ("what was I working on last week"), and relational (a local knowledge graph of people, projects, orgs, populated on ingest) — into one ranked context window, with per-signal contributions visible via `upii ask --debug`. Retrieval is measured on a committed labelled set; [eval/README.md](https://github.com/maddymaster/UPII/blob/main/eval/README.md) shows how to reproduce it with one command. The relational signal is weight-0 by default (see [Status](#status)).
+- **Consent-gated ambient capture.** A filesystem watcher keeps memory current, but sources are explicitly enabled and ambient events pass through an approval inbox before entering durable memory. Calendar events are staged the same way. Email bodies from a `.mbox` ingest have passport/ID values, card numbers, phone numbers, email addresses, and URLs redacted before storage.
 - **Graceful degradation.** No GPU, no API key, no internet? Retrieval still works. Without Ollama, `upii ask` returns a deterministic mock answer that is labelled as simulated.
+- **Reproducible hashes.** Re-ingesting the same corpus reproduces the same chunk hashes (`tests/test_chunk_determinism.py`). Citations stay stable across re-indexes; re-embedding is cache-safe.
 
 ## Quickstart
 
 Requires Python 3.10–3.12.
 
-### From source (recommended)
+### From PyPI
+
+PyPI currently ships `0.10.1`, the same version as this repository. `pip install upii` installs that release.
+
+```bash
+pip install upii            # or: pipx install upii
+```
+
+Then ingest your own notes from the folder you want to use as memory:
+
+```bash
+upii doctor                 # verify the local stack (db, vectors, model, disk)
+upii ingest ./notes --recursive
+upii search "Marrowbank alerts"
+upii ask "What did we agree with Marrowbank on alerts and reports?"
+```
+
+The sample corpus `demo_dataset/` ships in the [GitHub repository](https://github.com/maddymaster/UPII), not in the PyPI package. Clone the repo to run the demo commands below.
+
+### From source
 
 ```bash
 git clone https://github.com/maddymaster/UPII && cd UPII
@@ -77,18 +129,8 @@ upii ask "What did we agree with Marrowbank on alerts and reports?"
 ```
 
 UPII reads and writes memory in the current folder, so run these from the folder you want to
-use as memory. [docs/demo_runbook.md](docs/demo_runbook.md) walks through a full demo of
+use as memory. [docs/demo_runbook.md](https://github.com/maddymaster/UPII/blob/main/docs/demo_runbook.md) walks through a full demo of
 `upii ask` and the desktop overlay.
-
-### From PyPI
-
-```bash
-pip install upii            # or: pipx install upii
-```
-
-The PyPI release is older than this repository and lacks recent features described here (for
-example `upii overlay`, the token line and the closest-passage fallback). Install from source to
-get them.
 
 ### Models
 
@@ -102,7 +144,7 @@ tend to cite their sources more reliably.
 
 ```bash
 upii ingest ./notes --recursive   # build memory from a directory (idempotent)
-upii search "Marrowbank alerts"   # semantic + attributed retrieval
+upii search "Marrowbank alerts"   # ranked passages from memory
 upii ask "…"                      # answer over your corpus, with its sources
 upii write "follow-up" --target email   # synthesize in your voice
 upii watch ./inbox                # ambient capture (consent-gated)
@@ -145,7 +187,8 @@ model's general knowledge. Sources are listed only when the answer cites them; a
 cites nothing shows the closest passage, labelled as not cited.
 `python eval/run_abstention_eval.py` re-checks the threshold. Every answer says which model produced
 it: `upii ask` and `upii write` print `Answered by: …`, and the MCP server, overlay and HTTP API
-return a `model` field. `upii doctor` reports the configured provider.
+return a `model` field. When a model ran, `upii ask` also prints token counts and latency; MCP
+`upii_ask` and HTTP `POST /ask` return the same counts in `usage`. `upii doctor` reports the configured provider.
 
 ### Desktop overlay
 
@@ -176,7 +219,7 @@ upii mcp status                   # enabled state, per-tool scopes, exposure
 upii mcp serve                    # your MCP client starts this
 ```
 
-[docs/mcp_setup.md](docs/mcp_setup.md) covers client setup and the tools it exposes.
+[docs/mcp_setup.md](https://github.com/maddymaster/UPII/blob/main/docs/mcp_setup.md) covers client setup for Claude Desktop, Claude Code, and Cursor, and the tools the server exposes.
 
 ### HTTP API
 
@@ -243,27 +286,16 @@ curl -s "$U/audit?limit=50&offset=0"
 
 ## How it works
 
-```mermaid
-graph TD
-    User[User / Ambient Sources] -->|ingest| IngestionEngine
-    User -->|ask / search| Rehydrator
-
-    subgraph "Everything runs locally"
-        IngestionEngine -->|hash + dedup| MetadataStore[(SQLite — source of truth)]
-        IngestionEngine -->|deterministic chunking| Chunker
-        Chunker -->|local embeddings| Embedder
-        Embedder -->|store vectors| VectorStore[(LanceDB)]
-
-        Rehydrator -->|semantic| VectorStore
-        Rehydrator -->|temporal + relational| MetadataStore
-        Rehydrator -->|fused context| LLM[Ollama local / optional remote]
-        LLM -->|attributed answer| User
-    end
-```
+1. You (or an approved ambient source) ingest files.
+2. The ingestion engine hashes and deduplicates each document in SQLite, the source of truth.
+3. A deterministic chunker splits the document. Local embeddings are written to LanceDB.
+4. On ask or search, the rehydrator ranks passages with semantic, temporal, and relational signals.
+5. A local Ollama model (or an optional remote model, if you chose one) writes an attributed answer.
 
 Every write path — `ingest`, watch-approve — flows through a single deterministic pipeline (`src/upii/ingestion/pipeline.py`):
 
 - **Identity is content-addressed.** `doc_id = hash(content)`, `chunk_id = hash(chunk_text, config)`. No random UUIDs, no wall-clock, no path dependence. Same input ⇒ same memory state.
+- **Per-document chunk isolation.** Chunk rows are keyed by `(chunk_id, doc_id)`. Shared text keeps a separate row per document, so delete and edit stay scoped to that file.
 - **Dedup** — re-ingesting unchanged bytes is a no-op.
 - **Edit** — a changed file re-chunks only what changed; unchanged chunk hashes stay stable; the prior version (chunks + vectors + metadata) is purged.
 - **Delete** — removal cleans chunks, vectors, and metadata together.
@@ -302,9 +334,11 @@ bench/memory/.venv/bin/python -m pytest bench/memory/tests -q          # offline
 | Corpus stays on device | ✅ unless you choose a remote answer model |
 | Answers list the passages they cite | ✅ uncited answers show the closest passage, labelled |
 | Reproducible ingestion (stable hashes) | ✅ |
+| Per-document chunk isolation | ✅ rows keyed by `(chunk_id, doc_id)` |
 | Temporal + relational retrieval signals | ✅ both built; relational off by default ([status](#status)) |
 | Works fully offline | ✅ with a local model |
 | Consent-gated ambient capture | ✅ |
+| Token and latency when a model ran | ✅ CLI `upii ask`, MCP `upii_ask`, HTTP `POST /ask` |
 
 ## Contributing
 
