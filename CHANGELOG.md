@@ -14,6 +14,15 @@ Versions remain `0.x` until signed installers ship as `v1.0.0`.
 
 ## [Unreleased]
 
+## [0.10.1] - 2026-12-26
+
+### Docs
+
+- README (PyPI project page): add **Why we built UPII**, **How UPII is different from RAG**,
+  and **How UPII helps AI agents run with better memory**. Point relative links at GitHub so
+  they resolve on PyPI, and replace the mermaid diagram with a short numbered flow.
+  `pip install upii` now matches this release.
+
 ## [0.10.0] - 2026-12-25
 
 ### Added
@@ -833,7 +842,8 @@ Deterministic, reproducible, content-addressed ingestion.
 - `docs/phase2_reproducibility_audit.md` — non-determinism audit of the chunker
   and ingest path: seven findings, each with its resolution.
 
-[Unreleased]: https://github.com/maddymaster/UPII/compare/v0.10.0...HEAD
+[Unreleased]: https://github.com/maddymaster/UPII/compare/v0.10.1...HEAD
+[0.10.1]: https://github.com/maddymaster/UPII/compare/v0.10.0...v0.10.1
 [0.10.0]: https://github.com/maddymaster/UPII/compare/v0.9.1...v0.10.0
 [0.9.1]: https://github.com/maddymaster/UPII/compare/v0.9.0...v0.9.1
 [0.9.0]: https://github.com/maddymaster/UPII/compare/v0.8.1...v0.9.0

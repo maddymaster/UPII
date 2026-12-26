@@ -93,7 +93,7 @@ Requires Python 3.10–3.12.
 
 ### From PyPI
 
-PyPI currently ships `0.10.0`, the same version as this repository. `pip install upii` installs that release.
+PyPI currently ships `0.10.1`, the same version as this repository. `pip install upii` installs that release.
 
 ```bash
 pip install upii            # or: pipx install upii
