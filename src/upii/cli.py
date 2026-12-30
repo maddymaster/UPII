@@ -1,3 +1,4 @@
+from typing import List, Optional
 import typer
 import uuid
 import logging
@@ -794,50 +795,61 @@ def ask(
 
 @app.command()
 def sources(
-    action: str = typer.Argument(..., help="Action: list, enable, disable, audit"),
-    name: str = typer.Argument(None, help="Source name (for enable/disable)")
+    action: str = typer.Argument(..., help="Action: list, enable, disable, capture, audit"),
+    name: Optional[str] = typer.Argument(None, help="Source name (e.g. email, calendar, filesystem)"),
+    path: Optional[List[str]] = typer.Option(None, "--path", "-p", help="File or directory path for the source"),
 ):
-    """Manage passive ingestion sources."""
-    # Ensure all sources are registered
-    import upii.ambient.watcher 
-    import upii.ambient.dummy_sources
-    from upii.ambient.sources import registry, logger
-    
+    """Manage consent-gated ambient ingestion sources."""
+    # Ensure all real sources are registered
+    import upii.ambient.watcher
+    from upii.ambient.connectors import register_connectors
+    register_connectors()
+    from upii.ambient.sources import registry
+    from upii.core.config import config
+
+    expected_cfg = os.path.join(os.path.dirname(config.db_path), "sources.yaml")
+    registry.reload(expected_cfg)
+
     if action == "list":
-        sources = registry.get_all()
-        table = Table(title="Passive Sources")
+        all_sources = registry.get_all()
+        table = Table(title="Ambient Sources")
         table.add_column("Name", style="cyan")
         table.add_column("Enabled", style="magenta")
-        table.add_column("Running", style="green")
+        table.add_column("Paths", style="green")
         table.add_column("Description", style="dim")
-        
-        for s in sources:
-            enabled_str = "[green]Yes[/green]" if s['enabled'] else "[red]No[/red]"
-            running_str = "Yes" if s['running'] else "No"
-            table.add_row(s['name'], enabled_str, running_str, s['description'])
+
+        for s in all_sources:
+            enabled_str = "[green]Yes[/green]" if s["enabled"] else "[red]No[/red]"
+            cfg = s.get("config") or {}
+            paths_list = cfg.get("paths") or cfg.get("watch_paths") or []
+            paths_str = ", ".join(os.path.basename(p) or p for p in paths_list) if paths_list else "-"
+            table.add_row(s["name"], enabled_str, paths_str, s["description"])
         console.print(table)
-        
+
     elif action == "enable":
         if not name:
             console.print("[red]Please specify a source name.[/red]")
             return
-        
-        # Special case for filesystem config
-        if name == "filesystem":
-             path = typer.prompt("Path to watch?")
-             # We need to access the source instance to configure it
-             # Registry doesn't expose convenient config update manually here yet
-             # So we'll grab it
-             source = registry.sources.get(name)
-             if source:
-                 source.configure({"watch_paths": [os.path.abspath(path)]})
-        
+        if name not in registry.sources:
+            console.print(f"[red]Error: Source {name} not found[/red]")
+            return
+
+        if path:
+            abs_paths = [os.path.abspath(p) for p in path]
+            if name == "filesystem":
+                registry.configure_source(name, {"watch_paths": abs_paths})
+            else:
+                registry.configure_source(name, {"paths": abs_paths})
+        elif name == "filesystem":
+            prompted = typer.prompt("Path to watch?")
+            registry.configure_source(name, {"watch_paths": [os.path.abspath(prompted)]})
+
         try:
             registry.enable(name)
             console.print(f"[green]Enabled {name}[/green]")
         except Exception as e:
             console.print(f"[red]Error: {e}[/red]")
-            
+
     elif action == "disable":
         if not name:
             console.print("[red]Please specify a source name.[/red]")
@@ -847,7 +859,32 @@ def sources(
             console.print(f"[yellow]Disabled {name}[/yellow]")
         except Exception as e:
             console.print(f"[red]Error: {e}[/red]")
-            
+
+    elif action == "capture":
+        targets = [name] if name else [
+            s_name for s_name, src in registry.sources.items() if hasattr(src, "capture")
+        ]
+        total_staged = 0
+        for s_name in targets:
+            src = registry.sources.get(s_name)
+            if not src:
+                console.print(f"[red]Error: Source {s_name} not found[/red]")
+                return
+            if not hasattr(src, "capture"):
+                console.print(f"[yellow]Source '{s_name}' does not support on-demand capture (use 'upii watch').[/yellow]")
+                continue
+            if not registry.is_enabled(s_name):
+                console.print(f"[yellow]Source '{s_name}' is disabled (consent off). Nothing captured.[/yellow]")
+                continue
+            abs_paths = [os.path.abspath(p) for p in path] if path else None
+            count = src.capture(paths=abs_paths)
+            total_staged += count
+            console.print(
+                f"[green]{s_name}:[/green] staged {count} new item(s) into the approval inbox (not searchable until approved)."
+            )
+        if not name and total_staged == 0 and not any(registry.is_enabled(t) for t in targets):
+            console.print("No capture sources enabled. Run 'upii sources enable <name> --path <path>' first.")
+
     elif action == "audit":
         from upii.ambient.storage import StagingDB
         db = StagingDB()
