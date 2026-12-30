@@ -82,6 +82,7 @@ def approve_event(stg: StagingDB, target: Dict) -> InboxResult:
         metadata = {}
     ext = os.path.splitext(sdoc["file_path"])[1].lower().replace(".", "") or "note"
     doc_path = sdoc["file_path"]
+    source_type = ext
 
     # A staged calendar event also goes to calendar_events, where the temporal signal
     # reads it. One .ics file stages one item per event, so each event gets its own
@@ -93,13 +94,23 @@ def approve_event(stg: StagingDB, target: Dict) -> InboxResult:
 
         calendar_event_id = promote_staged_event(metadata, sdoc["file_path"], db)
         doc_path = f"{sdoc['file_path']}#{calendar_event_id}"
+    elif metadata.get("source_type") == "email":
+        # One .mbox file can stage multiple messages; give each message its own
+        # stable document path (matching LocalLoader) so approving a second message
+        # never overwrites the first message's chunks.
+        msg_key = (
+            (metadata.get("message_id") or "").strip().strip("<>")
+            or sdoc["content_hash"][:16]
+        )
+        doc_path = f"{sdoc['file_path']}#{msg_key}"
+        source_type = "email"
 
     doc = Document(
         path=doc_path,
         content_hash=sdoc["content_hash"],
         content=sdoc["parsed_content"],
         created_at=datetime.now(),
-        source_type=ext,
+        source_type=source_type,
         metadata=metadata,
     )
 

@@ -185,3 +185,19 @@ class StagingDB:
         cursor.execute("UPDATE staging_docs SET status = ? WHERE staging_id = ?", (status, staging_id))
         conn.commit()
         conn.close()
+
+    def has_staged_content(self, file_path: str, content_hash: str) -> bool:
+        """Return True if this (file_path, content_hash) was already staged.
+
+        Checks across all statuses (pending/approved/rejected) so re-capturing an
+        unchanged file is idempotent and never re-queues an already-reviewed item.
+        """
+        conn = sqlite3.connect(self.db_path)
+        try:
+            row = conn.execute(
+                "SELECT 1 FROM staging_docs WHERE file_path = ? AND content_hash = ? LIMIT 1",
+                (file_path, content_hash),
+            ).fetchone()
+            return row is not None
+        finally:
+            conn.close()
