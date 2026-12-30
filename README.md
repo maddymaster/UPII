@@ -340,6 +340,8 @@ bench/memory/.venv/bin/python -m pytest bench/memory/tests -q          # offline
 | Consent-gated ambient capture | ✅ |
 | Token and latency when a model ran | ✅ CLI `upii ask`, MCP `upii_ask`, HTTP `POST /ask` |
 
+Planned work, including multi-tenant isolation, permission-based access and office document formats, is listed in the [roadmap](docs/ROADMAP.md).
+
 ## Contributing
 
 Issues and PRs welcome. Start with:

@@ -14,6 +14,14 @@ Versions remain `0.x` until signed installers ship as `v1.0.0`.
 
 ## [Unreleased]
 
+### Docs
+
+- Add docs/ROADMAP.md: planned commercialisation items (multi-tenant and per-user
+  isolation, permission-based access, DOCX/XLSX/PPTX ingestion, changed-part re-indexing,
+  approved corrections, token-savings reporting, on-premises deployment, calibrated
+  confidence, cross-source entity matching), with priorities and acceptance criteria.
+  Link it from the README.
+
 ## [0.10.1] - 2026-12-26
 
 ### Docs
