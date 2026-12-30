@@ -14,6 +14,22 @@ Versions remain `0.x` until signed installers ship as `v1.0.0`.
 
 ## [Unreleased]
 
+### Changed
+
+- Retrieval fusion (D-1): the relational signal is enabled by default at weight 0.15
+  (previously 0), and the temporal weight is 0.10 (previously 0.25). Relational scores are
+  IDF-weighted and summed across the entities named in the query; entities present in more
+  than 15% of chunks are ignored. Chunk recency uses the document date (frontmatter `date`,
+  otherwise the file modification time) instead of the ingest time.
+- Document timestamps are stored as naive UTC. Frontmatter dates with a timezone
+  (`2026-12-20T10:00:00Z`, `2026-12-21T10:00:00+05:30`) no longer make retrieval fail.
+- **Re-index existing data:** indexes built before this change store the ingest time, and
+  older rows may carry a timezone offset, so the recency signal only reflects document
+  dates after the documents are ingested again.
+- Added the `eval/fusion/` benchmark (198 synthetic documents, 120 queries, 40 dev /
+  80 held-out test) and `eval/run_fusion_eval.py`. Recency in that eval is scored against
+  the benchmark anchor date (2026-12-30), so its results do not drift over time.
+
 ## [0.10.1] - 2026-12-26
 
 ### Docs

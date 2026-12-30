@@ -40,10 +40,11 @@ class Config:
     # eval set in eval/ (Recall@10 >= 0.85). Override per-call via `upii ask` flags.
     fusion_weight_semantic: float = 1.0
     fusion_weight_temporal: float = 0.10
-    # Relational enabled at 0.15 (D-1 / T-025): IDF-weighted multi-entity accumulation
-    # with a >15% corpus-frequency stop-entity guard delivers statistically significant
-    # uplift on the held-out fusion benchmark (eval/results/fusion_REPORT.md) with zero
-    # regression on the original 12-query retrieval eval (eval/results/REPORT.md).
+    # Relational enabled at 0.15 (D-1): IDF-weighted multi-entity accumulation with a
+    # >15% corpus-frequency stop-entity guard. The dev-split grid of the fusion
+    # benchmark selects 0.35. 0.15 is the largest grid value that leaves the original
+    # 12-query retrieval eval unregressed (0.20 and above drop its Recall@1 from 0.833
+    # to 0.750). The pull request reports results at both settings.
     fusion_weight_relational: float = 0.15
     # Recency / calendar-proximity half-life in days: a chunk/event this old
     # contributes half of a fresh one to the temporal signal.

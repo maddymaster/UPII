@@ -27,6 +27,7 @@ import random
 import shutil
 import sys
 import tempfile
+from datetime import datetime
 from pathlib import Path
 from typing import Dict, List
 
@@ -43,6 +44,9 @@ RESULTS_DIR = HERE / "results"
 TEMP_GRID = (0.0, 0.10, 0.20, 0.25, 0.35)
 REL_GRID = (0.0, 0.10, 0.15, 0.20, 0.25, 0.35)
 KS = (1, 5, 10)
+# Anchor date of eval/fusion/generate_benchmark.py (ref_date). Recency is scored
+# against this instant, read as local midnight, so results do not drift with the calendar.
+BENCHMARK_ANCHOR = datetime(2026, 12, 30)
 
 
 def ingest_isolated(index_dir: Path) -> Dict[str, List[str]]:
@@ -158,6 +162,8 @@ def main() -> int:
     dev_q = [q for q in all_q if q["split"] == "dev"]
     test_q = [q for q in all_q if q["split"] == "test"]
 
+    from upii.core import timeutil
+    timeutil.set_now_override(timeutil.document_datetime_to_naive_utc(BENCHMARK_ANCHOR))
     tmp_dir = Path(tempfile.mkdtemp(prefix="upii_fusion_eval_"))
     try:
         by_source = ingest_isolated(tmp_dir)
@@ -213,7 +219,11 @@ def main() -> int:
         for cat in categories:
             b_sub = [r for r in t_sem_rows if r["category"] == cat]
             f_sub = [r for r in t_all_rows if r["category"] == cat]
+            s_sub = [r for r in t_ship_rows if r["category"] == cat]
             by_cat[cat] = {
+                "shipped_defaults": summarize(s_sub),
+                "shipped_mrr_stats": paired_stats(b_sub, s_sub, "mrr"),
+                "shipped_r1_stats": paired_stats(b_sub, s_sub, "recall@1"),
                 "n": len(b_sub),
                 "semantic_only": summarize(b_sub),
                 "fusion": summarize(f_sub),
@@ -256,7 +266,10 @@ def main() -> int:
             f"Queries: **{data['counts']['total']} total** — fixed stratified split "
             f"**{data['counts']['dev']} dev / {data['counts']['test']} held-out test**.",
             "Protocol: (w_temporal, w_relational) grid-searched on **dev only** "
-            "(w_semantic=1.0); held-out **test** evaluated once at the dev-selected weights.",
+            "(w_semantic=1.0); held-out **test** evaluated at the dev-selected weights and "
+            "at the shipped defaults.",
+            f"Recency is scored against the benchmark anchor date "
+            f"{BENCHMARK_ANCHOR.date().isoformat()} (local midnight), not the run date.",
             "",
             f"Dev-selected weights: **w_semantic = 1.00, w_temporal = {wt_star:.2f}, "
             f"w_relational = {wr_star:.2f}** (dev MRR {best_dev['mrr']:.3f}, "
@@ -273,7 +286,28 @@ def main() -> int:
             f"| Shipped Defaults (1.00 / {live_cfg.fusion_weight_temporal:.2f} / {live_cfg.fusion_weight_relational:.2f}) | {t_ship['recall@1']:.3f} | {t_ship['recall@5']:.3f} | {t_ship['recall@10']:.3f} | {t_ship['mrr']:.3f} | {t_ship['ndcg@10']:.3f} |",
             f"| **Full Fusion (1.00 / {wt_star:.2f} / {wr_star:.2f})** | **{t_all['recall@1']:.3f}** | **{t_all['recall@5']:.3f}** | **{t_all['recall@10']:.3f}** | **{t_all['mrr']:.3f}** | **{t_all['ndcg@10']:.3f}** |",
             "",
-            "## Full Fusion vs Semantic-Only — Paired Statistics (Held-Out Test, n=80)",
+            "## Shipped Defaults vs Semantic-Only — Paired Statistics (Held-Out Test, n=80)",
+            "",
+            "| Metric | Semantic-only | Shipped Defaults | Delta | 95% Bootstrap CI | Paired p-value | Wins / Losses / Ties |",
+            "|---|---|---|---|---|---|---|",
+        ]
+        for k, label in (
+            ("recall@1", "Recall@1"),
+            ("recall@5", "Recall@5"),
+            ("recall@10", "Recall@10"),
+            ("mrr", "MRR"),
+            ("ndcg@10", "nDCG@10"),
+        ):
+            st = stats_ship_vs_sem[k]
+            lines.append(
+                f"| {label} | {t_sem[k]:.3f} | {t_ship[k]:.3f} | "
+                f"{st['delta']:+.3f} | [{st['ci95_lo']:+.3f}, {st['ci95_hi']:+.3f}] | "
+                f"{st['p_value']:.4f} | {st['wins']} / {st['losses']} / {st['ties']} |"
+            )
+
+        lines += [
+            "",
+            "## Dev-Selected Full Fusion vs Semantic-Only — Paired Statistics (Held-Out Test, n=80)",
             "",
             "| Metric | Semantic-only | Full Fusion | Delta | 95% Bootstrap CI | Paired p-value | Wins / Losses / Ties |",
             "|---|---|---|---|---|---|---|",
@@ -313,10 +347,29 @@ def main() -> int:
             f"ΔR@1 = {stats_full_vs_tmp['recall@1']['delta']:+.3f} "
             f"(wins/losses={stats_full_vs_tmp['recall@1']['wins']}/{stats_full_vs_tmp['recall@1']['losses']})",
             "",
-            "## Held-Out Test Breakdown by Query Category",
+            f"## Held-Out Test Breakdown by Query Category: Shipped Defaults "
+            f"(1.00 / {live_cfg.fusion_weight_temporal:.2f} / {live_cfg.fusion_weight_relational:.2f})",
             "",
-            "| Category | n | R@1 (sem -> fused) | R@10 (sem -> fused) | MRR (sem -> fused) | Δ MRR [95% CI] |",
-            "|---|---|---|---|---|---|",
+            "| Category | n | R@1 (sem -> shipped) | R@10 (sem -> shipped) | MRR (sem -> shipped) | Δ MRR [95% CI] | p |",
+            "|---|---|---|---|---|---|---|",
+        ]
+        for cat in categories:
+            c = by_cat[cat]
+            ms = c["shipped_mrr_stats"]
+            lines.append(
+                f"| {cat} | {c['n']} | "
+                f"{c['semantic_only']['recall@1']:.3f} -> {c['shipped_defaults']['recall@1']:.3f} | "
+                f"{c['semantic_only']['recall@10']:.3f} -> {c['shipped_defaults']['recall@10']:.3f} | "
+                f"{c['semantic_only']['mrr']:.3f} -> {c['shipped_defaults']['mrr']:.3f} | "
+                f"{ms['delta']:+.3f} [{ms['ci95_lo']:+.3f}, {ms['ci95_hi']:+.3f}] | {ms['p_value']:.4f} |"
+            )
+        lines += [
+            "",
+            f"## Held-Out Test Breakdown by Query Category: Dev-Selected Weights "
+            f"(1.00 / {wt_star:.2f} / {wr_star:.2f})",
+            "",
+            "| Category | n | R@1 (sem -> fused) | R@10 (sem -> fused) | MRR (sem -> fused) | Δ MRR [95% CI] | p |",
+            "|---|---|---|---|---|---|---|",
         ]
         for cat in categories:
             c = by_cat[cat]
@@ -326,7 +379,7 @@ def main() -> int:
                 f"{c['semantic_only']['recall@1']:.3f} -> {c['fusion']['recall@1']:.3f} | "
                 f"{c['semantic_only']['recall@10']:.3f} -> {c['fusion']['recall@10']:.3f} | "
                 f"{c['semantic_only']['mrr']:.3f} -> {c['fusion']['mrr']:.3f} | "
-                f"{ms['delta']:+.3f} [{ms['ci95_lo']:+.3f}, {ms['ci95_hi']:+.3f}] |"
+                f"{ms['delta']:+.3f} [{ms['ci95_lo']:+.3f}, {ms['ci95_hi']:+.3f}] | {ms['p_value']:.4f} |"
             )
 
         RESULTS_DIR.mkdir(parents=True, exist_ok=True)
@@ -336,6 +389,7 @@ def main() -> int:
         return 0
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
+        timeutil.set_now_override(None)
 
 
 if __name__ == "__main__":

@@ -11,6 +11,7 @@ from upii.analysis.entity_extractor import EntityExtractor
 from upii.storage.db import DB
 from upii.storage.vector import LocalVectorStore
 from upii.analysis.embeddings import Embedder
+from upii.core.timeutil import naive_utc_now, stored_timestamp_to_naive_utc
 
 # The three fusion signals, in a fixed order for stable reporting.
 SIGNALS = ("semantic", "temporal", "relational")
@@ -147,7 +148,7 @@ class ContextRehydrator:
         except Exception:
             owners = {}
 
-        now = datetime.now()
+        now = naive_utc_now()
         for hit in hits:
             chk = hit["chunk"]
             cand = candidates.get(chk.chunk_hash)
@@ -176,7 +177,7 @@ class ContextRehydrator:
         if not any(k in query.lower() for k in temporal_keywords):
             return
 
-        now = datetime.now()
+        now = naive_utc_now()
         for event in self._get_calendar_events(query):
             parts = event.get("participants")
             if isinstance(parts, str):
@@ -198,7 +199,7 @@ class ContextRehydrator:
                     end_char=len(text),
                 )
                 candidates[chunk_hash] = cand
-            cand.bump("temporal", self._recency_score(event.get("start_time"), now), "calendar")
+            cand.bump("temporal", self._recency_score(event.get("start_time"), now, naive_is_local=True), "calendar")
 
     def _collect_relational(self, query: str, candidates: Dict[str, _Candidate]) -> float:
         """Knowledge-graph entity overlap -> IDF-weighted multi-entity relational score.
@@ -360,13 +361,13 @@ class ContextRehydrator:
             return None
         return max(-1.0, min(1.0, 1.0 - distance / 2.0))
 
-    def _recency_score(self, when, now: datetime) -> float:
+    def _recency_score(self, when, now: datetime, naive_is_local: bool = False) -> float:
         """Exponential-decay recency in [0,1] from a timestamp to ``now``.
 
         Half-life is ``config.temporal_halflife_days``. Future timestamps are
         clamped to a full score of 1.0; unparseable input scores 0.0.
         """
-        dt = self._parse_dt(when)
+        dt = stored_timestamp_to_naive_utc(when, naive_is_local=naive_is_local)
         if dt is None:
             return 0.0
         age_days = (now - dt).total_seconds() / 86400.0
@@ -389,7 +390,7 @@ class ContextRehydrator:
     def _build_time_filter(self, time_filter: Optional[str]) -> Optional[str]:
         if not time_filter:
             return None
-        now = datetime.now()
+        now = naive_utc_now()
         if time_filter == "last_week":
             cutoff = now - timedelta(days=7)
             return f"timestamp >= '{cutoff.isoformat()}'"
