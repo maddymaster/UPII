@@ -74,15 +74,16 @@ Early preview. The core capture, retrieval and ambient stack works and is tested
 interfaces are still moving.
 
 **Known gaps — worth knowing before you judge the claims below:**
-- **The relational retrieval signal is off by default.** Ingestion populates a local
-  knowledge graph (people/orgs/projects) and `upii knowledge --graph` renders it, but on
-  the retrieval eval, letting the relational signal re-rank is not yet net-positive (it can
-  boost a chunk that merely *mentions* a query entity over a better semantic match), so its
-  fusion weight defaults to 0. Raise it per query with `upii ask --w-relational`.
+- **The relational retrieval signal is on by default at weight 0.15.** Ingestion populates a
+  local knowledge graph (people/orgs/projects) and `upii knowledge --graph` renders it. The
+  relational score now adds up IDF-weighted matches across the entities named in the query and
+  ignores entities that appear in more than 15% of chunks, so a chunk that merely mentions a
+  common name is no longer boosted over a better semantic match. Defaults are semantic 1.00,
+  temporal 0.10, relational 0.15. Change them per query with `upii ask --w-relational`.
 
 ## Retrieval and capture details
 
-- **More than cosine similarity.** The Context Rehydrator is built to fuse three signals — semantic (vectors), temporal ("what was I working on last week"), and relational (a local knowledge graph of people, projects, orgs, populated on ingest) — into one ranked context window, with per-signal contributions visible via `upii ask --debug`. Retrieval is measured on a committed labelled set; [eval/README.md](https://github.com/maddymaster/UPII/blob/main/eval/README.md) shows how to reproduce it with one command. The relational signal is weight-0 by default (see [Status](#status)).
+- **More than cosine similarity.** The Context Rehydrator is built to fuse three signals — semantic (vectors), temporal ("what was I working on last week"), and relational (a local knowledge graph of people, projects, orgs, populated on ingest) — into one ranked context window, with per-signal contributions visible via `upii ask --debug`. Retrieval is measured on a committed labelled set; [eval/README.md](https://github.com/maddymaster/UPII/blob/main/eval/README.md) shows how to reproduce it with one command. The relational signal defaults to weight 0.15 (see [Status](#status)).
 - **Consent-gated ambient capture.** A filesystem watcher keeps memory current, but sources are explicitly enabled and ambient events pass through an approval inbox before entering durable memory. Calendar events are staged the same way. Email bodies from a `.mbox` ingest have passport/ID values, card numbers, phone numbers, email addresses, and URLs redacted before storage.
 - **Graceful degradation.** No GPU, no API key, no internet? Retrieval still works. Without Ollama, `upii ask` returns a deterministic mock answer that is labelled as simulated.
 - **Reproducible hashes.** Re-ingesting the same corpus reproduces the same chunk hashes (`tests/test_chunk_determinism.py`). Citations stay stable across re-indexes; re-embedding is cache-safe.
@@ -335,7 +336,7 @@ bench/memory/.venv/bin/python -m pytest bench/memory/tests -q          # offline
 | Answers list the passages they cite | ✅ uncited answers show the closest passage, labelled |
 | Reproducible ingestion (stable hashes) | ✅ |
 | Per-document chunk isolation | ✅ rows keyed by `(chunk_id, doc_id)` |
-| Temporal + relational retrieval signals | ✅ both built; relational off by default ([status](#status)) |
+| Temporal + relational retrieval signals | ✅ both built; relational on by default at weight 0.15 ([status](#status)) |
 | Works fully offline | ✅ with a local model |
 | Consent-gated ambient capture | ✅ |
 | Token and latency when a model ran | ✅ CLI `upii ask`, MCP `upii_ask`, HTTP `POST /ask` |
