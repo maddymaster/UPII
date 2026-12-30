@@ -22,6 +22,7 @@ class Chunk:
     index: int = 0
     embedding: Optional[List[float]] = None
     category: str = "note" # note, decision, task
+    timestamp: Optional[str] = None
 
 @dataclass
 class RankedChunk(Chunk):

@@ -126,3 +126,97 @@ def test_deduplication():
     assert len(final) == 1
     assert final[0].score == 1.2
     assert final[0].source_signal == "entity"
+
+
+def test_relational_accumulates_multiple_query_entities(monkeypatch):
+    """A chunk matching two query entities outscores a chunk matching only one."""
+    from upii.core.types import Chunk
+
+    class MockEmbedder:
+        def encode(self, *args):
+            import numpy as np
+            return np.zeros(384)
+    monkeypatch.setattr("upii.analysis.rehydration.Embedder.get_instance", lambda: MockEmbedder())
+
+    class MockVectorStore:
+        def __init__(self, *a, **k): pass
+        def search_scored(self, vec, limit=5, where_clause=None):
+            ts = datetime.now().isoformat()
+            return [
+                {"chunk": Chunk("d1", "c_one", "Project Omega note", 0, 0), "distance": 0.3, "timestamp": ts},
+                {"chunk": Chunk("d2", "c_two", "Project Omega with Dr. Sivan", 0, 0), "distance": 0.3, "timestamp": ts},
+            ]
+    monkeypatch.setattr("upii.analysis.rehydration.LocalVectorStore", MockVectorStore)
+
+    class MockDB:
+        def init_db(self): pass
+        def get_chunk_count(self): return 20
+        def get_calendar_events(self, *a, **k): return []
+        def get_entity_edges(self, name):
+            if "Omega" in name:
+                return [
+                    {"chunk_hash": "c_one", "text": "Project Omega note", "doc_id": "d1", "confidence": 0.95},
+                    {"chunk_hash": "c_two", "text": "Project Omega with Dr. Sivan", "doc_id": "d2", "confidence": 0.95},
+                ]
+            if "Sivan" in name:
+                return [
+                    {"chunk_hash": "c_two", "text": "Project Omega with Dr. Sivan", "doc_id": "d2", "confidence": 0.90},
+                ]
+            return []
+    monkeypatch.setattr("upii.analysis.rehydration.DB", lambda: MockDB())
+
+    ranked = ContextRehydrator().rehydrate(
+        "What did Dr. Sivan decide for Project Omega?",
+        limit=5,
+        weights={"semantic": 1.0, "temporal": 0.0, "relational": 0.2},
+    )
+    assert ranked[0].chunk_hash == "c_two"
+    assert ranked[0].signals["relational"] > ranked[1].signals["relational"]
+
+
+def test_relational_ignores_ubiquitous_stop_entity(monkeypatch):
+    """An entity present in >15% of a non-trivial corpus does not boost."""
+    from upii.core.types import Chunk
+
+    class MockEmbedder:
+        def encode(self, *args):
+            import numpy as np
+            return np.zeros(384)
+    monkeypatch.setattr("upii.analysis.rehydration.Embedder.get_instance", lambda: MockEmbedder())
+
+    class MockVectorStore:
+        def __init__(self, *a, **k): pass
+        def search_scored(self, vec, limit=5, where_clause=None):
+            ts = datetime.now().isoformat()
+            return [
+                {"chunk": Chunk("d0", "c_best", "Best semantic hit", 0, 0), "distance": 0.1, "timestamp": ts},
+                {"chunk": Chunk("d1", "c_noisy", "Mentions UPII", 0, 0), "distance": 0.4, "timestamp": ts},
+            ]
+    monkeypatch.setattr("upii.analysis.rehydration.LocalVectorStore", MockVectorStore)
+
+    class MockDB:
+        def init_db(self): pass
+        def get_chunk_count(self): return 40
+        def get_calendar_events(self, *a, **k): return []
+        def get_entity_edges(self, name):
+            # 10 of 40 chunks = 25% > 15% stop-entity threshold
+            return [
+                {"chunk_hash": "c_noisy" if i == 0 else f"c_other_{i}", "text": "UPII", "doc_id": f"d{i}", "confidence": 0.70}
+                for i in range(10)
+            ]
+    monkeypatch.setattr("upii.analysis.rehydration.DB", lambda: MockDB())
+
+    ranked = ContextRehydrator().rehydrate(
+        "How does UPII work?",
+        limit=5,
+        weights={"semantic": 1.0, "temporal": 0.0, "relational": 0.5},
+    )
+    assert ranked[0].chunk_hash == "c_best"
+    assert all(c.signals["relational"] == 0.0 for c in ranked)
+
+
+def test_entity_extractor_does_not_merge_across_newlines():
+    from upii.analysis.entity_extractor import EntityExtractor
+    ents = EntityExtractor().extract("# 1:1 with Priya\n\nPriya owns the harness.")
+    names = [e.name for e in ents]
+    assert names == ["Priya"]
