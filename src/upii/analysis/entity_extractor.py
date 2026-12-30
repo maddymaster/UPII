@@ -87,17 +87,17 @@ class EntityExtractor:
     """Regex + gazetteer entity extractor. Emits PERSON / ORG / PROJECT."""
 
     def __init__(self):
-        self._project_re = re.compile(rf"\b{_PROJECT_TRIGGER}\s+[A-Z][\w-]*")
-        self._titled_re = re.compile(rf"\b{_TITLE}\.?\s+[A-Z][a-z]+(?:\s+[A-Z][a-z]+)?")
+        self._project_re = re.compile(rf"\b{_PROJECT_TRIGGER}[ \t]+[A-Z][\w-]*")
+        self._titled_re = re.compile(rf"\b{_TITLE}\.?[ \t]+[A-Z][a-z]+(?:[ \t]+[A-Z][a-z]+)?")
         # 1-3 capitalised name words then a suffix. The name-word class excludes
         # '.' so it cannot swallow a preceding sentence's final word across a full
         # stop ("...last Friday. Meridian Systems"); {1,3} (not {0,}) means a bare
         # suffix with no name in front ("LLC") is not matched.
-        self._org_suffix_re = re.compile(rf"\b(?:[A-Z][A-Za-z&]+\s+){{1,3}}{_ORG_SUFFIX}\b")
+        self._org_suffix_re = re.compile(rf"\b(?:[A-Z][A-Za-z&]+[ \t]+){{1,3}}{_ORG_SUFFIX}\b")
         self._acronym_re = re.compile(r"\b[A-Z]{2,6}\b")
         # A capitalised token, optionally followed by one more capitalised token
         # (surname). Person-hood is decided by the first token being a known name.
-        self._name_re = re.compile(r"\b([A-Z][a-z]+)(?:\s+([A-Z][a-z]+))?\b")
+        self._name_re = re.compile(r"\b([A-Z][a-z]+)(?:[ \t]+([A-Z][a-z]+))?\b")
 
     def extract(self, text: str) -> List[Entity]:
         entities: List[Entity] = []

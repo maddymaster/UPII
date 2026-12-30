@@ -137,7 +137,18 @@ class LocalLoader:
                 return
 
             stats = os.stat(file_path)
-            created_at = datetime.fromtimestamp(stats.st_ctime)
+            created_at = datetime.fromtimestamp(stats.st_mtime)
+            fm_date = meta.get("date")
+            if fm_date is not None:
+                if isinstance(fm_date, datetime):
+                    created_at = fm_date
+                elif hasattr(fm_date, "year") and hasattr(fm_date, "month") and hasattr(fm_date, "day"):
+                    created_at = datetime(fm_date.year, fm_date.month, fm_date.day)
+                else:
+                    try:
+                        created_at = datetime.fromisoformat(str(fm_date))
+                    except Exception:
+                        pass
 
             metadata = {"size": stats.st_size}
             metadata.update(meta)  # frontmatter keys (author, etc.) win

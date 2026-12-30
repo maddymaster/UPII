@@ -86,8 +86,11 @@ def _ingest_core(doc, db, vector_store, embedder, chunker, force, flush=None):
     chunks = chunker.chunk(doc)
     texts = [c.text for c in chunks]
     embeddings = embedder.embed(texts) if texts else []
+    doc_ts = doc.created_at.isoformat() if doc.created_at is not None else None
     for i, chunk in enumerate(chunks):
         chunk.embedding = embeddings[i]
+        if chunk.timestamp is None and doc_ts is not None:
+            chunk.timestamp = doc_ts
 
     # 4. Store metadata.
     db.upsert_document(doc, doc_id)

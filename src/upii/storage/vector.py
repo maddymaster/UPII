@@ -230,7 +230,7 @@ class LocalVectorStore:
                 "vector": c.embedding,
                 "text": c.text,
                 "doc_id": c.doc_hash,
-                "timestamp": datetime.now().isoformat()
+                "timestamp": c.timestamp or datetime.now().isoformat()
             })
             
         if not data:

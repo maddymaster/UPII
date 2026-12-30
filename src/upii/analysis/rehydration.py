@@ -45,6 +45,12 @@ class _Candidate:
             self.raw[signal] = value
         self.sources.add(source)
 
+    def add(self, signal: str, value: float, source: str) -> None:
+        """Accumulate ``value`` onto ``signal`` (sum across distinct matches)."""
+        if value > 0:
+            self.raw[signal] = self.raw.get(signal, 0.0) + value
+        self.sources.add(source)
+
 
 class ContextRehydrator:
     """
@@ -102,14 +108,14 @@ class ContextRehydrator:
         pool = max(limit * 4, 20)
         self._collect_semantic(query, time_filter, pool, candidates)
         self._collect_temporal(query, candidates)
-        self._collect_relational(query, candidates)
+        rel_floor = self._collect_relational(query, candidates)
 
         if min_similarity is not None:
             candidates = {
                 k: c for k, c in candidates.items()
                 if c.cosine is not None and c.cosine >= min_similarity
             }
-        return self._fuse(candidates, w, limit)
+        return self._fuse(candidates, w, limit, rel_norm_floor=rel_floor)
 
     # -- signal collection -----------------------------------------------------
     def _collect_semantic(
@@ -194,26 +200,66 @@ class ContextRehydrator:
                 candidates[chunk_hash] = cand
             cand.bump("temporal", self._recency_score(event.get("start_time"), now), "calendar")
 
-    def _collect_relational(self, query: str, candidates: Dict[str, _Candidate]) -> None:
-        """Knowledge-graph entity overlap -> relational score.
+    def _collect_relational(self, query: str, candidates: Dict[str, _Candidate]) -> float:
+        """Knowledge-graph entity overlap -> IDF-weighted multi-entity relational score.
 
-        Entities mentioned in the query are looked up in the entity graph; every
-        chunk linked to them gets a relational score. When that chunk is already a
-        semantic candidate this *fuses* onto the existing entry (boosting it);
-        otherwise the related chunk is introduced as a new candidate.
+        For each distinct entity mentioned in the query, every linked chunk receives
+        ``edge_confidence * idf(entity)`` where ``idf = log(1 + N/df) / log(1 + N)``
+        in ``(0, 1]`` down-weights ubiquitous entities (e.g. a product name present
+        across many chunks) while preserving full weight (1.0) for rare/unique ones.
+        Scores are *summed* across distinct query entities so a chunk matching
+        multiple query entities outranks one matching only a single entity.
+
+        Returns ``max_single_conf`` (the highest single-edge confidence seen), used
+        as a floor for relational normalisation so a single ubiquitous entity is not
+        inflated to 1.0 by max-normalisation.
         """
         entities = self.entity_extractor.extract(query)
+        if not entities:
+            return 0.0
+
+        try:
+            total_chunks = int(self.db.get_chunk_count())
+        except Exception:
+            total_chunks = 0
+
+        seen_names = set()
+        max_single_conf = 0.0
+
         for entity in entities:
+            key = entity.name.lower()
+            if key in seen_names:
+                continue
+            seen_names.add(key)
+
             try:
                 edges = self.db.get_entity_edges(entity.name)
             except Exception:
                 edges = []
+            if not edges:
+                continue
+
+            per_chunk: Dict[str, Dict] = {}
             for edge in edges:
-                chunk_hash = edge["chunk_hash"]
-                # The extractor rule's confidence (project 0.95 ... acronym org 0.70):
-                # a chunk linked through a surer match scores higher.
-                conf = edge.get("confidence")
-                rel_score = float(conf) if conf is not None else 1.0
+                ch = edge["chunk_hash"]
+                conf = float(edge["confidence"]) if edge.get("confidence") is not None else 1.0
+                prev = per_chunk.get(ch)
+                if prev is None or conf > prev["conf"]:
+                    per_chunk[ch] = {"edge": edge, "conf": conf}
+
+            df = len(per_chunk)
+            n_docs = max(total_chunks, df, 1)
+            # Entities present in >15% of a non-trivial corpus (e.g. a workspace or
+            # product name) are non-discriminating stop-entities and should not boost.
+            if n_docs >= 10 and (df / n_docs) > 0.15:
+                continue
+            idf = math.log(1.0 + n_docs / df) / math.log(1.0 + n_docs)
+
+            for chunk_hash, item in per_chunk.items():
+                edge = item["edge"]
+                conf = item["conf"]
+                if conf > max_single_conf:
+                    max_single_conf = conf
                 cand = candidates.get(chunk_hash)
                 if cand is None:
                     cand = _Candidate(
@@ -223,21 +269,30 @@ class ContextRehydrator:
                         category="entity_recall",
                     )
                     candidates[chunk_hash] = cand
-                cand.bump("relational", rel_score, f"entity:{entity.name}")
+                cand.add("relational", conf * idf, f"entity:{entity.name}")
+
+        return max_single_conf
 
     # -- fusion ----------------------------------------------------------------
     def _fuse(
-        self, candidates: Dict[str, _Candidate], weights: Dict[str, float], limit: int
+        self,
+        candidates: Dict[str, _Candidate],
+        weights: Dict[str, float],
+        limit: int,
+        rel_norm_floor: float = 0.0,
     ) -> List[RankedChunk]:
         """Normalise each signal to [0,1], combine with weights, rank, truncate."""
         if not candidates:
             return []
 
         cands = list(candidates.values())
-        # Max-normalise each signal across the candidate set so the strongest
-        # candidate on a signal scores 1.0 and signals are comparable before
-        # weighting. Max-norm (not min-max) keeps an absent signal at exactly 0.
+        # Max-normalise each signal across the candidate set so signals are
+        # comparable before weighting, keeping an absent signal at exactly 0.
+        # For relational, floor the denominator at the highest single-edge
+        # confidence so a single ubiquitous (low-IDF) entity is not inflated to 1.0.
         maxes = {s: max((c.raw.get(s, 0.0) for c in cands), default=0.0) for s in SIGNALS}
+        if maxes["relational"] > 0 and rel_norm_floor > maxes["relational"]:
+            maxes["relational"] = rel_norm_floor
 
         ranked: List[RankedChunk] = []
         for c in cands:
