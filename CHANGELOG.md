@@ -29,8 +29,8 @@ Versions remain `0.x` until signed installers ship as `v1.0.0`.
 
 ### Fixed
 
-- An embedding model that returns fewer vectors than chunks now stops the ingest of that file
-  instead of storing it incomplete.
+- An embedding model that does not return exactly one non-empty vector per chunk now stops the
+  ingest of that file with a clear message.
 
 ### Changed
 

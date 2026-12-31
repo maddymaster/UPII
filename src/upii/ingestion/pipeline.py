@@ -44,21 +44,24 @@ class IngestResult:
     re_embedded_chunks: int = 0  # new or changed chunks that were embedded
 
 
-def _replace_prior_versions(doc: Document, db, vector_store, model=None, flush=None):
-    """Remove any document previously stored at ``doc.path`` whose content differs.
+def _prior_versions(doc: Document, db) -> list:
+    """Documents stored at ``doc.path`` whose content differs from ``doc``."""
+    return [d for d in db.get_documents_by_path(doc.path)
+            if d["content_hash"] != doc.content_hash]
+
+
+def _remove_versions(prior: list, db, vector_store, model=None, flush=None):
+    """Remove the documents in ``prior``, the earlier versions of a file being ingested.
 
     Returns ``(removed, known)``: the number of stale chunks purged, and the vectors that
     can be reused, as ``{chunk id: vector}``. This is the edit path: same source path, new
     content hash. A version's vectors are reusable only if its stamp matches them and
     ``model``; with ``model=None`` none are.
 
-    The versions are looked up once, first, so one that another writer stores later is
-    never removed. ``flush`` is called at most once, before anything is read or deleted: a
+    ``flush`` is called at most once, before any vector is read or anything is deleted: a
     pending write for a document we are about to delete would otherwise land *after* the
     delete and resurrect its vectors.
     """
-    prior = [d for d in db.get_documents_by_path(doc.path)
-             if d["content_hash"] != doc.content_hash]
     if prior and flush is not None:
         flush()
     removed, known = 0, {}
@@ -126,12 +129,15 @@ def _ingest_core(doc, db, vector_store, embedder, chunker, force, flush=None):
 
     # 2. Edit: drop any prior version of this file before writing the new one, and keep its
     #    vectors at hand. An embedding that fails after this leaves the file out of the index
-    #    until it is ingested again. ``force`` reuses nothing.
+    #    until it is ingested again. ``force`` reuses nothing. The versions are looked up
+    #    once, before the model loads or the buffer is written: either can take long, and a
+    #    version that another writer stores meanwhile must not be removed.
+    prior = _prior_versions(doc, db)
     if hasattr(type(embedder), "bound"):
         embedder = embedder.bound()  # one loaded model for the whole document
     model = _model_name(embedder)
-    removed, known = _replace_prior_versions(doc, db, vector_store,
-                                             None if force else model, flush)
+    removed, known = _remove_versions(prior, db, vector_store,
+                                      None if force else model, flush)
 
     # 3. Chunk + embed what the prior version did not hold. A chunk id is a hash of the
     #    chunk's text and the chunker config, so an equal id means an equal vector as long

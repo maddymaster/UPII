@@ -322,6 +322,36 @@ def test_an_edit_never_removes_a_version_stored_after_it_looked(store, monkeypat
     assert store.chunks()[path] == {c.chunk_hash for c in seen[1].chunks}
 
 
+@pytest.mark.parametrize("fails", [True, False])
+def test_an_edit_never_removes_a_version_stored_while_the_model_loads(store, monkeypatch, fails):
+    from upii.analysis import embeddings
+    paragraphs = _paragraphs("cold", 40)
+    path = store.write("c.md", _text(paragraphs))
+    store.ingest(path)
+    slow = store.load(_edited(store, "c.md", paragraphs))
+    newest = store.write("c.md", _text(paragraphs + ["The newest line."]))
+    seen = []
+
+    class Loading:
+        def __init__(self, name):
+            seen.append(store.ingest(newest))
+
+        def encode(self, texts, **kw):
+            if fails:
+                raise RuntimeError("model failed")
+            return np.array(CountingEmbedder().embed(texts))
+
+    monkeypatch.setattr(embeddings, "SentenceTransformer", Loading)
+    monkeypatch.setattr(embeddings.Embedder, "_instance", None)
+    monkeypatch.setattr(embeddings.Embedder, "_named", (None, None))
+    if fails:
+        with pytest.raises(RuntimeError):
+            ingest_document(slow, store.db, store.vec, embeddings.Embedder(), RecursiveChunker())
+    else:
+        ingest_document(slow, store.db, store.vec, embeddings.Embedder(), RecursiveChunker())
+    assert {c.chunk_hash for c in seen[0].chunks} <= store.chunks()[path]
+
+
 def test_one_ingest_keeps_one_loaded_model(store, monkeypatch):
     """The model is replaced, and the setting changed, while a document is embedded."""
     from upii.analysis.embeddings import Embedder
@@ -345,7 +375,9 @@ def test_one_ingest_keeps_one_loaded_model(store, monkeypatch):
     monkeypatch.setattr(Embedder, "_instance", Loaded(4.0, swap))
     paragraphs = _paragraphs("bound", 40)
     path = store.write("l.md", _text(paragraphs))
-    store.ingest(path, Embedder())  # made by model-b, and stamped so
+    first = store.ingest(path, Embedder())  # made by model-b, and stamped so
+    rows = store.vec.embeddings_for_doc(first.doc_id)
+    assert store.db.get_index_stamp(first.doc_id) == _index_stamp("model-b", first.doc_id, rows)
     paragraphs[35] += "One more line."
     store.write("l.md", _text(paragraphs))
     result = store.ingest(path, Embedder())
