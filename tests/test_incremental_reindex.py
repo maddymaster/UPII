@@ -5,11 +5,13 @@ asked to embed, no model.
 """
 import hashlib
 import random
+import sqlite3
 from datetime import datetime
 from unittest.mock import patch
 
 import pytest
 
+from upii.core.errors import StorageError
 from upii.core.types import Chunk, Document, Task
 from upii.ingestion.chunker import RecursiveChunker
 from upii.ingestion.loader import LocalLoader
@@ -296,6 +298,93 @@ def test_task_moves_to_the_chunk_that_holds_it_not_the_largest_overlap(store):
                              source_doc_id="d")])
     store.db.add_chunks(cut(600, len(text)), replace_doc_id="d")
     assert store.db.get_tasks()[0].source_chunk_id == f"600-{len(text)}"
+
+
+def _state(store, *doc_ids):
+    return store.chunks(), [store.vectors(d) for d in doc_ids], store.edges()
+
+
+@pytest.mark.parametrize("edit", [False, True])
+def test_an_open_reader_stops_the_ingest_with_nothing_lost(store, monkeypatch, edit):
+    monkeypatch.setattr(DB, "get_connection", lambda self: sqlite3.connect(self.path, timeout=0.1))
+    paragraphs = _paragraphs("read", 40)
+    path = store.write("r.md", _text(paragraphs))
+    first = ingest_document(store.load(path), store.db, store.vec, Marked(3.0),
+                            RecursiveChunker(700, 100))
+    if edit:
+        _edited(store, "r.md", paragraphs)
+    before = _state(store, first.doc_id)
+    reader = store.db.get_connection()
+    try:
+        reader.execute("BEGIN")
+        reader.execute("SELECT * FROM chunks").fetchall()
+        with pytest.raises(StorageError, match="in use"):
+            store.ingest(path, Marked(4.0), force=not edit)
+    finally:
+        reader.close()
+    assert _state(store, first.doc_id) == before
+    result = store.ingest(path, Marked(4.0), force=not edit)
+    assert result.status == ("updated" if edit else "ingested")
+    assert len(store.vectors(result.doc_id)) == result.n_chunks
+    store.chunks()
+
+
+@pytest.mark.parametrize("edit", [False, True])
+def test_a_commit_that_fails_brings_the_vectors_back(store, monkeypatch, edit):
+    class NoCommit(sqlite3.Connection):
+        def commit(self):
+            raise sqlite3.OperationalError("disk is full")
+
+    paragraphs = _paragraphs("full", 40)
+    path = store.write("d.md", _text(paragraphs))
+    first = store.ingest(path)
+    rows = store.vec.rows_for_doc(first.doc_id).to_pylist()
+    before = _state(store, first.doc_id)
+    if edit:
+        _edited(store, "d.md", paragraphs)
+    with monkeypatch.context() as m:
+        m.setattr(DB, "get_connection", lambda self: sqlite3.connect(self.path, factory=NoCommit))
+        with pytest.raises(sqlite3.OperationalError):
+            store.ingest(path, force=not edit)
+    assert _state(store, first.doc_id) == before
+    key = lambda row: row["id"]  # noqa: E731
+    assert sorted(store.vec.rows_for_doc(first.doc_id).to_pylist(), key=key) == sorted(rows, key=key)
+    if edit:
+        assert store.ingest(path).reused_chunks > 0
+
+
+@pytest.mark.parametrize("first_chunker", [RecursiveChunker(), RecursiveChunker(700, 100)])
+def test_every_task_line_is_listed_once(store, first_chunker):
+    from upii.analysis.nlp import TaskExtractor
+
+    def ingest(chunker, **kw):
+        r = ingest_document(store.load(path), store.db, store.vec, CountingEmbedder(), chunker, **kw)
+        store.db.add_tasks(TaskExtractor().extract(r.chunks))
+        return r
+
+    # A task on every fourth line, all with the same words, so many fall into overlaps.
+    lines = ["TODO: check logs" if i % 4 == 0 else f"journal {i} " + "abcde " * (i % 30)
+             for i in range(160)]
+    path = store.write("n.md", "\n\n".join(lines) + "\n")
+    ingest(first_chunker)
+    ids = {t.task_id for t in store.db.get_tasks()}
+    assert len(ids) == 40
+    for task_id in sorted(ids)[:15]:
+        store.db.update_task_status(task_id, "done")
+    done = {t.task_id for t in store.db.get_tasks(status="done")}
+    for chunker in (RecursiveChunker(), RecursiveChunker(), RecursiveChunker(500, 200)):
+        ingest(chunker, force=True)
+        assert {t.task_id for t in store.db.get_tasks()} == ids
+        assert {t.task_id for t in store.db.get_tasks(status="done")} == done
+
+
+def test_a_task_cut_off_by_a_chunk_end_is_not_listed_twice():
+    from upii.analysis.nlp import TaskExtractor
+    text = "intro\n- [ ] water the plants on the balcony\nmore"
+    chunks = [Chunk(doc_hash="d", chunk_hash=str(i), text=text[a:b], start_char=a, end_char=b)
+              for i, (a, b) in enumerate([(0, 24), (4, len(text)), (6, 45)])]
+    assert [t.description for t in TaskExtractor().extract(chunks)] == [
+        "water the plants on the balcony"]
 
 
 @pytest.mark.parametrize("answer", [lambda v: v[:-1], lambda v: v + v[:1],

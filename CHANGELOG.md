@@ -20,8 +20,8 @@ Versions remain `0.x` until signed installers ship as `v1.0.0`.
   change keep their id and stored vector, and only new or changed chunks are embedded.
   `IngestResult` reports `reused_chunks` and `re_embedded_chunks`. Vectors are reused only if
   they are exactly the ones stored with the file under the same `embedding_model` setting;
-  otherwise, and with `--force`, the whole file is embedded again. If a model is replaced under the same name, run
-  `upii ingest --force`.
+  otherwise, and with `--force`, the whole file is embedded again. If a model is replaced
+  under the same name, run `upii ingest --force`.
 - **Chunk boundaries move less when text is inserted or removed.** Documents of at least twice
   the chunk size (2,000 characters by default) are first split into sections at line starts
   chosen from the nearby text (headings and paragraph starts first), so an edit moves the
@@ -35,8 +35,10 @@ Versions remain `0.x` until signed installers ship as `v1.0.0`.
 - An embedding model that returns fewer vectors than chunks now stops the ingest of that file
   instead of storing it incomplete.
 - `--force` removes chunk rows left over from an earlier chunking of the same file.
-- A `--force` ingest that fails while it writes the metadata, chunks or entities changes nothing.
-  Tasks found in the file keep their id and status and are not listed twice.
+- An edit or a `--force` ingest that fails while it replaces the stored version changes nothing.
+  It also stops with "The database is in use" if another program is reading the database.
+- A task line is listed once, also when it falls into two overlapping chunks. After `--force`,
+  tasks keep their id and status and are not listed again.
 - A chunk overlap that is negative or not smaller than the chunk size is refused.
 
 ### Changed

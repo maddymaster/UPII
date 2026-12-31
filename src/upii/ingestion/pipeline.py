@@ -95,8 +95,8 @@ def _ingest_core(doc, db, vector_store, embedder, chunker, force, flush=None):
     prior = [d for d in db.get_documents_by_path(doc.path)
              if d["content_hash"] != doc.content_hash]
     chunks = chunker.chunk(doc)
-    if prior and flush is not None:
-        flush()  # the prior version's vectors may still be buffered
+    if (prior or force) and flush is not None:
+        flush()  # vectors about to be reused or replaced may still be buffered
     known = {}
     if not force:
         for d in prior:
@@ -111,17 +111,6 @@ def _ingest_core(doc, db, vector_store, embedder, chunker, force, flush=None):
             chunk.embedding = known[chunk.chunk_hash]
     stamp = _index_stamp(doc_id, [(c.chunk_hash, c.embedding) for c in chunks])
 
-    # 3. Edit: drop the prior version. This comes after embedding, so a failure there
-    #    leaves the version already stored untouched. Vectors are deleted by document,
-    #    never by chunk id, because other documents may hold the same chunk.
-    old_ids: Set[str] = set()
-    for d in prior:
-        res = db.delete_document(d["content_hash"])
-        if res:
-            vector_store.delete(res["doc_id"])
-            old_ids.update(res["chunk_ids"])
-    removed = len(old_ids - {c.chunk_hash for c in chunks})
-
     # One convention for every stored document timestamp: naive UTC. Frontmatter
     # dates may carry an offset (e.g. "...Z"), file mtimes are local wall-clock time.
     if doc.created_at is not None:
@@ -133,7 +122,7 @@ def _ingest_core(doc, db, vector_store, embedder, chunker, force, flush=None):
         if chunk.timestamp is None and doc_ts is not None:
             chunk.timestamp = doc_ts
 
-    # 4. Entities per chunk for the knowledge graph. Edges are keyed by chunk_hash, so two
+    # 3. Entities per chunk for the knowledge graph. Edges are keyed by chunk_hash, so two
     #    entities in the same chunk co-occur, and each keeps the confidence of the extractor
     #    rule that produced it.
     mentions = [
@@ -142,23 +131,33 @@ def _ingest_core(doc, db, vector_store, embedder, chunker, force, flush=None):
         for ent in _ENTITY_EXTRACTOR.extract(ch.text)
     ]
 
-    # 5. Store the document, its chunks and its entity edges in one transaction: all of
-    #    them, or none. Each write replaces what the document had, so it is idempotent.
-    with db.transaction() as conn:
-        db.upsert_document(doc, doc_id, index_stamp=stamp, conn=conn)
-        db.add_chunks(chunks, replace_doc_id=doc_id, conn=conn)
-        db.write_entities_for_doc(doc_id, mentions, conn=conn)
-
-        # Only a *forced* re-ingest can reach here with vectors already present for this
-        # doc_id: doc_id is a pure function of content_hash, and step 1 returns early
-        # otherwise, so a new or edited document always has a doc_id nobody has indexed.
-        # Deleting unconditionally cost ~44% of ingest wall time at 1,200 docs and grew
-        # with index size, because a LanceDB delete rewrites fragments. It is the last step
-        # before the commit, so any failure up to here leaves both stores as they were.
-        if force:
-            if flush is not None:
-                flush()  # never let a buffered write land after this delete
-            vector_store.delete(doc_id)
+    # 4. Replace what is stored: the prior version of an edited file, or this document on a
+    #    *forced* ingest. SQLite is one transaction, and it is locked before anything is
+    #    changed, so another program reading the database stops the ingest here and not at
+    #    the commit. The old vectors go last, and come back if the commit still fails.
+    #    Vectors are deleted by document, never by chunk id, because other documents may
+    #    hold the same chunk, and only where some can exist: a new doc_id has none
+    #    (doc_id is a pure function of content_hash, and step 1 returns early), and a
+    #    needless delete cost ~44% of ingest wall time at 1,200 docs.
+    old_ids: Set[str] = set()
+    taken = []
+    try:
+        with db.transaction(exclusive=bool(prior or force)) as conn:
+            for d in prior:
+                gone = db.delete_document(d["content_hash"], conn=conn)
+                old_ids.update(gone["chunk_ids"] if gone else ())
+            db.upsert_document(doc, doc_id, index_stamp=stamp, conn=conn)
+            db.add_chunks(chunks, replace_doc_id=doc_id, conn=conn)
+            db.write_entities_for_doc(doc_id, mentions, conn=conn)
+            for old in [d["doc_id"] for d in prior] + ([doc_id] if force else []):
+                rows = vector_store.rows_for_doc(old)
+                vector_store.delete(old)
+                taken.append(rows)
+    except BaseException:
+        for rows in taken:
+            vector_store.put_back(rows)
+        raise
+    removed = len(old_ids - {c.chunk_hash for c in chunks})
 
     status = "updated" if prior else "ingested"
     return (

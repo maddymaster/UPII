@@ -46,6 +46,7 @@ class Task:
     source_doc_id: str = ""
     created_at: str = ""
     index: int = 0
+    place: Optional[int] = None  # where the description starts in the document; not stored
 
 class ILoader(Protocol):
     def load(self, path: str) -> Generator[Document, None, None]: ...

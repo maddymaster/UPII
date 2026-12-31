@@ -277,18 +277,32 @@ class LocalVectorStore:
         except Exception as e:
             raise StorageError(f"LanceDB delete error: {e}")
 
-    def embeddings_for_doc(self, doc_id: str) -> List[Tuple[str, List[float]]]:
-        """``(chunk id, vector)`` for every row stored for one document."""
+    def rows_for_doc(self, doc_id: str) -> Optional[pa.Table]:
+        """Every stored row of one document, complete, so :meth:`put_back` can restore it."""
         table = self._get_table()
         if table is None:
-            return []
+            return None
         try:
             safe = doc_id.replace("'", "''")
-            t = (table.search().where(f"doc_id = '{safe}'").select(["id", "vector"])
-                 .limit(None).to_arrow())
+            return table.search().where(f"doc_id = '{safe}'").limit(None).to_arrow()
         except Exception as e:
             raise StorageError(f"LanceDB read error: {e}")
-        return list(zip(t.column("id").to_pylist(), t.column("vector").to_pylist()))
+
+    def put_back(self, rows: Optional[pa.Table]) -> None:
+        """Store rows taken with :meth:`rows_for_doc` again."""
+        if rows is None or rows.num_rows == 0:
+            return
+        try:
+            self._get_table().add(rows)
+        except Exception as e:
+            raise StorageError(f"LanceDB error: {e}")
+
+    def embeddings_for_doc(self, doc_id: str) -> List[Tuple[str, List[float]]]:
+        """``(chunk id, vector)`` for every row stored for one document."""
+        rows = self.rows_for_doc(doc_id)
+        if rows is None:
+            return []
+        return list(zip(rows.column("id").to_pylist(), rows.column("vector").to_pylist()))
 
     def search(self, query_vec: List[float], limit: int = 5, where_clause: Optional[str] = None) -> List[Chunk]:
         table = self._get_table()
