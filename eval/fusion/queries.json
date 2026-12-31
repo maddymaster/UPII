@@ -1,0 +1,1212 @@
+{
+  "seed": 20261230,
+  "corpus_docs": 198,
+  "corpus_fingerprint": "56c0a0ee5772a11b",
+  "counts": {
+    "total": 120,
+    "dev": 40,
+    "test": 80
+  },
+  "queries": [
+    {
+      "id": "q_gen_00",
+      "category": "general_or_broad",
+      "subcategory": "pure_semantic",
+      "query": "How long are cold-storage encrypted backups retained before rotation?",
+      "gold_sources": [
+        "doc_168.md"
+      ],
+      "split": "dev"
+    },
+    {
+      "id": "q_gen_07",
+      "category": "general_or_broad",
+      "subcategory": "pure_semantic",
+      "query": "How often are local HMAC signing keys rotated?",
+      "gold_sources": [
+        "doc_175.md"
+      ],
+      "split": "dev"
+    },
+    {
+      "id": "q_gen_09",
+      "category": "general_or_broad",
+      "subcategory": "pure_semantic",
+      "query": "Which checksum algorithm is used for content-addressed chunk IDs?",
+      "gold_sources": [
+        "doc_177.md"
+      ],
+      "split": "dev"
+    },
+    {
+      "id": "q_gen_10",
+      "category": "general_or_broad",
+      "subcategory": "pure_semantic",
+      "query": "What is the default context token ceiling before answer synthesis?",
+      "gold_sources": [
+        "doc_178.md"
+      ],
+      "split": "dev"
+    },
+    {
+      "id": "q_gen_11",
+      "category": "general_or_broad",
+      "subcategory": "pure_semantic",
+      "query": "How are retrieved passages isolated against prompt injection?",
+      "gold_sources": [
+        "doc_179.md"
+      ],
+      "split": "dev"
+    },
+    {
+      "id": "q_gen_12",
+      "category": "general_or_broad",
+      "subcategory": "pure_semantic",
+      "query": "What is the written scorecard deadline after a candidate interview?",
+      "gold_sources": [
+        "doc_180.md"
+      ],
+      "split": "dev"
+    },
+    {
+      "id": "q_gen_16",
+      "category": "general_or_broad",
+      "subcategory": "broad_upii",
+      "query": "How does UPII prevent duplicate chunks when a folder is re-ingested?",
+      "gold_sources": [
+        "doc_184.md"
+      ],
+      "split": "dev"
+    },
+    {
+      "id": "q_gen_20",
+      "category": "general_or_broad",
+      "subcategory": "broad_upii",
+      "query": "How does UPII avoid false-positive antivirus blocks on Windows?",
+      "gold_sources": [
+        "doc_188.md"
+      ],
+      "split": "dev"
+    },
+    {
+      "id": "q_gen_23",
+      "category": "general_or_broad",
+      "subcategory": "broad_upii",
+      "query": "What happens in UPII when a question has no supporting evidence?",
+      "gold_sources": [
+        "doc_191.md"
+      ],
+      "split": "dev"
+    },
+    {
+      "id": "q_gen_28",
+      "category": "general_or_broad",
+      "subcategory": "broad_upii",
+      "query": "How does UPII speed up entity-to-chunk joins at query time?",
+      "gold_sources": [
+        "doc_196.md"
+      ],
+      "split": "dev"
+    },
+    {
+      "id": "q_multi_02",
+      "category": "multi_entity",
+      "subcategory": "budget",
+      "query": "What cost or spend action did Prof. Alvarez agree on with ICEYE?",
+      "gold_sources": [
+        "doc_001.md"
+      ],
+      "split": "dev"
+    },
+    {
+      "id": "q_multi_06",
+      "category": "multi_entity",
+      "subcategory": "pilot",
+      "query": "What deployment milestone did Prof. Lin complete with Vertex Holdings?",
+      "gold_sources": [
+        "doc_099.md"
+      ],
+      "split": "dev"
+    },
+    {
+      "id": "q_multi_07",
+      "category": "multi_entity",
+      "subcategory": "budget",
+      "query": "What cost or spend action did Dr. Sivan agree on with Helios Ventures?",
+      "gold_sources": [
+        "doc_015.md"
+      ],
+      "split": "dev"
+    },
+    {
+      "id": "q_multi_08",
+      "category": "multi_entity",
+      "subcategory": "security",
+      "query": "What security safeguard did Mr. Tanaka establish with NASA?",
+      "gold_sources": [
+        "doc_084.md"
+      ],
+      "split": "dev"
+    },
+    {
+      "id": "q_multi_09",
+      "category": "multi_entity",
+      "subcategory": "security",
+      "query": "What security safeguard did Prof. Alvarez establish with Northstar Industries?",
+      "gold_sources": [
+        "doc_086.md"
+      ],
+      "split": "dev"
+    },
+    {
+      "id": "q_multi_11",
+      "category": "multi_entity",
+      "subcategory": "pilot",
+      "query": "What deployment milestone did Prof. Lin complete with Acme Corp?",
+      "gold_sources": [
+        "doc_093.md"
+      ],
+      "split": "dev"
+    },
+    {
+      "id": "q_multi_13",
+      "category": "multi_entity",
+      "subcategory": "architecture",
+      "query": "What systems optimization did David Okafor and Vertex Holdings sign off on?",
+      "gold_sources": [
+        "doc_065.md"
+      ],
+      "split": "dev"
+    },
+    {
+      "id": "q_multi_19",
+      "category": "multi_entity",
+      "subcategory": "security",
+      "query": "What security safeguard did David Okafor establish with Helios Ventures?",
+      "gold_sources": [
+        "doc_073.md"
+      ],
+      "split": "dev"
+    },
+    {
+      "id": "q_multi_23",
+      "category": "multi_entity",
+      "subcategory": "incident",
+      "query": "What outage root cause did Ms. Osei trace with Helios Ventures?",
+      "gold_sources": [
+        "doc_024.md"
+      ],
+      "split": "dev"
+    },
+    {
+      "id": "q_multi_26",
+      "category": "multi_entity",
+      "subcategory": "incident",
+      "query": "What outage root cause did Nina Patel trace with Solstice Group?",
+      "gold_sources": [
+        "doc_018.md"
+      ],
+      "split": "dev"
+    },
+    {
+      "id": "q_single_00",
+      "category": "single_entity",
+      "subcategory": "budget",
+      "query": "What spend adjustment was recorded in the Project Nimbus budget review?",
+      "gold_sources": [
+        "doc_010.md"
+      ],
+      "split": "dev"
+    },
+    {
+      "id": "q_single_01",
+      "category": "single_entity",
+      "subcategory": "vendor",
+      "query": "What vendor contract clause was agreed with Borealis Institute?",
+      "gold_sources": [
+        "doc_049.md"
+      ],
+      "split": "dev"
+    },
+    {
+      "id": "q_single_02",
+      "category": "single_entity",
+      "subcategory": "architecture",
+      "query": "What latency or design optimization was approved by Dr. Sivan?",
+      "gold_sources": [
+        "doc_067.md"
+      ],
+      "split": "dev"
+    },
+    {
+      "id": "q_single_04",
+      "category": "single_entity",
+      "subcategory": "pilot",
+      "query": "What rollout milestone was completed for Project Omega?",
+      "gold_sources": [
+        "doc_091.md"
+      ],
+      "split": "dev"
+    },
+    {
+      "id": "q_single_05",
+      "category": "single_entity",
+      "subcategory": "architecture",
+      "query": "What latency or design optimization was approved by Priya?",
+      "gold_sources": [
+        "doc_058.md"
+      ],
+      "split": "dev"
+    },
+    {
+      "id": "q_single_06",
+      "category": "single_entity",
+      "subcategory": "pilot",
+      "query": "What rollout milestone was completed for Codename Vertex?",
+      "gold_sources": [
+        "doc_101.md"
+      ],
+      "split": "dev"
+    },
+    {
+      "id": "q_single_13",
+      "category": "single_entity",
+      "subcategory": "architecture",
+      "query": "What latency or design optimization was approved by Sarah?",
+      "gold_sources": [
+        "doc_064.md"
+      ],
+      "split": "dev"
+    },
+    {
+      "id": "q_single_16",
+      "category": "single_entity",
+      "subcategory": "security",
+      "query": "What compliance control was recorded in the Operation Kestrel security audit?",
+      "gold_sources": [
+        "doc_081.md"
+      ],
+      "split": "dev"
+    },
+    {
+      "id": "q_single_21",
+      "category": "single_entity",
+      "subcategory": "vendor",
+      "query": "What vendor contract clause was agreed with ICEYE?",
+      "gold_sources": [
+        "doc_038.md"
+      ],
+      "split": "dev"
+    },
+    {
+      "id": "q_single_24",
+      "category": "single_entity",
+      "subcategory": "incident",
+      "query": "What caused the production outage documented for Project Solis?",
+      "gold_sources": [
+        "doc_026.md"
+      ],
+      "split": "dev"
+    },
+    {
+      "id": "q_time_00",
+      "category": "time_sensitive",
+      "subcategory": "embedding model",
+      "query": "What is the latest embedding model decision for Project Omega?",
+      "gold_sources": [
+        "doc_109.md"
+      ],
+      "split": "dev"
+    },
+    {
+      "id": "q_time_03",
+      "category": "time_sensitive",
+      "subcategory": "primary owner",
+      "query": "What is the latest primary owner decision for Project Nimbus?",
+      "gold_sources": [
+        "doc_115.md"
+      ],
+      "split": "dev"
+    },
+    {
+      "id": "q_time_07",
+      "category": "time_sensitive",
+      "subcategory": "backup cadence",
+      "query": "What is the latest backup cadence decision for Operation Meridian?",
+      "gold_sources": [
+        "doc_123.md"
+      ],
+      "split": "dev"
+    },
+    {
+      "id": "q_time_09",
+      "category": "time_sensitive",
+      "subcategory": "default local LLM",
+      "query": "What is the latest default local LLM decision for Codename Zephyr?",
+      "gold_sources": [
+        "doc_127.md"
+      ],
+      "split": "dev"
+    },
+    {
+      "id": "q_time_10",
+      "category": "time_sensitive",
+      "subcategory": "hardware target",
+      "query": "What is the latest hardware target decision for Project Larch?",
+      "gold_sources": [
+        "doc_129.md"
+      ],
+      "split": "dev"
+    },
+    {
+      "id": "q_time_13",
+      "category": "time_sensitive",
+      "subcategory": "installer format",
+      "query": "What is the latest installer format decision for Project Atlas?",
+      "gold_sources": [
+        "doc_135.md"
+      ],
+      "split": "dev"
+    },
+    {
+      "id": "q_time_19",
+      "category": "time_sensitive",
+      "subcategory": "offsite venue",
+      "query": "What is the latest offsite venue decision for Operation Meridian?",
+      "gold_sources": [
+        "doc_147.md"
+      ],
+      "split": "dev"
+    },
+    {
+      "id": "q_time_21",
+      "category": "time_sensitive",
+      "subcategory": "telemetry policy",
+      "query": "What is the latest telemetry policy decision for Codename Zephyr?",
+      "gold_sources": [
+        "doc_151.md"
+      ],
+      "split": "dev"
+    },
+    {
+      "id": "q_time_22",
+      "category": "time_sensitive",
+      "subcategory": "vector quantization",
+      "query": "What is the latest vector quantization decision for Project Larch?",
+      "gold_sources": [
+        "doc_153.md"
+      ],
+      "split": "dev"
+    },
+    {
+      "id": "q_time_24",
+      "category": "time_sensitive",
+      "subcategory": "benchmark suite",
+      "query": "What is the latest benchmark suite decision for Project Omega?",
+      "gold_sources": [
+        "doc_157.md"
+      ],
+      "split": "dev"
+    },
+    {
+      "id": "q_gen_01",
+      "category": "general_or_broad",
+      "subcategory": "pure_semantic",
+      "query": "What is the standard debounce interval for desktop autosave bursts?",
+      "gold_sources": [
+        "doc_169.md"
+      ],
+      "split": "test"
+    },
+    {
+      "id": "q_gen_02",
+      "category": "general_or_broad",
+      "subcategory": "pure_semantic",
+      "query": "Which serialization format is used for lossless archive exports?",
+      "gold_sources": [
+        "doc_170.md"
+      ],
+      "split": "test"
+    },
+    {
+      "id": "q_gen_03",
+      "category": "general_or_broad",
+      "subcategory": "pure_semantic",
+      "query": "How many CPU cores are reserved for background indexing in quiet mode?",
+      "gold_sources": [
+        "doc_171.md"
+      ],
+      "split": "test"
+    },
+    {
+      "id": "q_gen_04",
+      "category": "general_or_broad",
+      "subcategory": "pure_semantic",
+      "query": "What is the maximum archive expansion ratio allowed during ingestion?",
+      "gold_sources": [
+        "doc_172.md"
+      ],
+      "split": "test"
+    },
+    {
+      "id": "q_gen_05",
+      "category": "general_or_broad",
+      "subcategory": "pure_semantic",
+      "query": "Which day and time window is reserved for scheduled maintenance?",
+      "gold_sources": [
+        "doc_173.md"
+      ],
+      "split": "test"
+    },
+    {
+      "id": "q_gen_06",
+      "category": "general_or_broad",
+      "subcategory": "pure_semantic",
+      "query": "What is the target cold-start budget for the local CLI?",
+      "gold_sources": [
+        "doc_174.md"
+      ],
+      "split": "test"
+    },
+    {
+      "id": "q_gen_08",
+      "category": "general_or_broad",
+      "subcategory": "pure_semantic",
+      "query": "What is the minimum free-disk warning threshold in the health check?",
+      "gold_sources": [
+        "doc_176.md"
+      ],
+      "split": "test"
+    },
+    {
+      "id": "q_gen_13",
+      "category": "general_or_broad",
+      "subcategory": "pure_semantic",
+      "query": "Which file lists glob patterns excluded from folder watching?",
+      "gold_sources": [
+        "doc_181.md"
+      ],
+      "split": "test"
+    },
+    {
+      "id": "q_gen_14",
+      "category": "general_or_broad",
+      "subcategory": "pure_semantic",
+      "query": "What idle RAM ceiling does the desktop daemon target?",
+      "gold_sources": [
+        "doc_182.md"
+      ],
+      "split": "test"
+    },
+    {
+      "id": "q_gen_15",
+      "category": "general_or_broad",
+      "subcategory": "broad_upii",
+      "query": "How does UPII verify zero network egress during air-gapped operation?",
+      "gold_sources": [
+        "doc_183.md"
+      ],
+      "split": "test"
+    },
+    {
+      "id": "q_gen_17",
+      "category": "general_or_broad",
+      "subcategory": "broad_upii",
+      "query": "What local HTTP address does UPII bind its API server to?",
+      "gold_sources": [
+        "doc_185.md"
+      ],
+      "split": "test"
+    },
+    {
+      "id": "q_gen_18",
+      "category": "general_or_broad",
+      "subcategory": "broad_upii",
+      "query": "How does UPII handle interrupted batch folder ingestion?",
+      "gold_sources": [
+        "doc_186.md"
+      ],
+      "split": "test"
+    },
+    {
+      "id": "q_gen_19",
+      "category": "general_or_broad",
+      "subcategory": "broad_upii",
+      "query": "Which SQLite journaling mode does UPII enable for concurrent reads?",
+      "gold_sources": [
+        "doc_187.md"
+      ],
+      "split": "test"
+    },
+    {
+      "id": "q_gen_21",
+      "category": "general_or_broad",
+      "subcategory": "broad_upii",
+      "query": "What SBOM format does UPII publish alongside release artifacts?",
+      "gold_sources": [
+        "doc_189.md"
+      ],
+      "split": "test"
+    },
+    {
+      "id": "q_gen_22",
+      "category": "general_or_broad",
+      "subcategory": "broad_upii",
+      "query": "How does UPII keep crash diagnostic bundles privacy-safe?",
+      "gold_sources": [
+        "doc_190.md"
+      ],
+      "split": "test"
+    },
+    {
+      "id": "q_gen_24",
+      "category": "general_or_broad",
+      "subcategory": "broad_upii",
+      "query": "How does UPII handle semicolon-delimited European CSV spreadsheets?",
+      "gold_sources": [
+        "doc_192.md"
+      ],
+      "split": "test"
+    },
+    {
+      "id": "q_gen_25",
+      "category": "general_or_broad",
+      "subcategory": "broad_upii",
+      "query": "How does UPII prevent symlink loops during recursive directory scans?",
+      "gold_sources": [
+        "doc_193.md"
+      ],
+      "split": "test"
+    },
+    {
+      "id": "q_gen_26",
+      "category": "general_or_broad",
+      "subcategory": "broad_upii",
+      "query": "What tie-breaker does UPII use when two chunks have identical fusion scores?",
+      "gold_sources": [
+        "doc_194.md"
+      ],
+      "split": "test"
+    },
+    {
+      "id": "q_gen_27",
+      "category": "general_or_broad",
+      "subcategory": "broad_upii",
+      "query": "How does UPII protect local backup files at rest?",
+      "gold_sources": [
+        "doc_195.md"
+      ],
+      "split": "test"
+    },
+    {
+      "id": "q_gen_29",
+      "category": "general_or_broad",
+      "subcategory": "broad_upii",
+      "query": "How does UPII reduce first-query latency after daemon startup?",
+      "gold_sources": [
+        "doc_197.md"
+      ],
+      "split": "test"
+    },
+    {
+      "id": "q_multi_00",
+      "category": "multi_entity",
+      "subcategory": "pilot",
+      "query": "What deployment milestone did Mr. Tanaka complete with Orion Partners?",
+      "gold_sources": [
+        "doc_097.md"
+      ],
+      "split": "test"
+    },
+    {
+      "id": "q_multi_01",
+      "category": "multi_entity",
+      "subcategory": "incident",
+      "query": "What outage root cause did Ms. Osei trace with Northstar Industries?",
+      "gold_sources": [
+        "doc_020.md"
+      ],
+      "split": "test"
+    },
+    {
+      "id": "q_multi_03",
+      "category": "multi_entity",
+      "subcategory": "vendor",
+      "query": "What commercial clause did Priya finalize with Solstice Group?",
+      "gold_sources": [
+        "doc_048.md"
+      ],
+      "split": "test"
+    },
+    {
+      "id": "q_multi_04",
+      "category": "multi_entity",
+      "subcategory": "incident",
+      "query": "What outage root cause did Nina Patel trace with Helios Ventures?",
+      "gold_sources": [
+        "doc_029.md"
+      ],
+      "split": "test"
+    },
+    {
+      "id": "q_multi_05",
+      "category": "multi_entity",
+      "subcategory": "budget",
+      "query": "What cost or spend action did Ms. Osei agree on with Borealis Institute?",
+      "gold_sources": [
+        "doc_009.md"
+      ],
+      "split": "test"
+    },
+    {
+      "id": "q_multi_10",
+      "category": "multi_entity",
+      "subcategory": "architecture",
+      "query": "What systems optimization did Priya and Meridian Systems sign off on?",
+      "gold_sources": [
+        "doc_069.md"
+      ],
+      "split": "test"
+    },
+    {
+      "id": "q_multi_12",
+      "category": "multi_entity",
+      "subcategory": "incident",
+      "query": "What outage root cause did Alice Smith trace with Solstice Group?",
+      "gold_sources": [
+        "doc_019.md"
+      ],
+      "split": "test"
+    },
+    {
+      "id": "q_multi_14",
+      "category": "multi_entity",
+      "subcategory": "architecture",
+      "query": "What systems optimization did Dr. Ramachandran and Helios Ventures sign off on?",
+      "gold_sources": [
+        "doc_055.md"
+      ],
+      "split": "test"
+    },
+    {
+      "id": "q_multi_15",
+      "category": "multi_entity",
+      "subcategory": "vendor",
+      "query": "What commercial clause did Ms. Osei finalize with Orion Partners?",
+      "gold_sources": [
+        "doc_045.md"
+      ],
+      "split": "test"
+    },
+    {
+      "id": "q_multi_16",
+      "category": "multi_entity",
+      "subcategory": "vendor",
+      "query": "What commercial clause did Dr. Sivan finalize with Solstice Group?",
+      "gold_sources": [
+        "doc_042.md"
+      ],
+      "split": "test"
+    },
+    {
+      "id": "q_multi_17",
+      "category": "multi_entity",
+      "subcategory": "vendor",
+      "query": "What commercial clause did John Carter finalize with Acme Corp?",
+      "gold_sources": [
+        "doc_051.md"
+      ],
+      "split": "test"
+    },
+    {
+      "id": "q_multi_18",
+      "category": "multi_entity",
+      "subcategory": "security",
+      "query": "What security safeguard did Priya establish with Cascade Technologies?",
+      "gold_sources": [
+        "doc_080.md"
+      ],
+      "split": "test"
+    },
+    {
+      "id": "q_multi_20",
+      "category": "multi_entity",
+      "subcategory": "budget",
+      "query": "What cost or spend action did David Okafor agree on with Vertex Holdings?",
+      "gold_sources": [
+        "doc_005.md"
+      ],
+      "split": "test"
+    },
+    {
+      "id": "q_multi_21",
+      "category": "multi_entity",
+      "subcategory": "pilot",
+      "query": "What deployment milestone did Priya complete with Vertex Holdings?",
+      "gold_sources": [
+        "doc_103.md"
+      ],
+      "split": "test"
+    },
+    {
+      "id": "q_multi_22",
+      "category": "multi_entity",
+      "subcategory": "budget",
+      "query": "What cost or spend action did Alice Smith agree on with Acme Corp?",
+      "gold_sources": [
+        "doc_002.md"
+      ],
+      "split": "test"
+    },
+    {
+      "id": "q_multi_24",
+      "category": "multi_entity",
+      "subcategory": "architecture",
+      "query": "What systems optimization did Dr. Sivan and Solstice Group sign off on?",
+      "gold_sources": [
+        "doc_071.md"
+      ],
+      "split": "test"
+    },
+    {
+      "id": "q_multi_25",
+      "category": "multi_entity",
+      "subcategory": "architecture",
+      "query": "What systems optimization did Alice Smith and Vertex Holdings sign off on?",
+      "gold_sources": [
+        "doc_068.md"
+      ],
+      "split": "test"
+    },
+    {
+      "id": "q_multi_27",
+      "category": "multi_entity",
+      "subcategory": "vendor",
+      "query": "What commercial clause did Ms. Osei finalize with Acme Corp?",
+      "gold_sources": [
+        "doc_039.md"
+      ],
+      "split": "test"
+    },
+    {
+      "id": "q_multi_28",
+      "category": "multi_entity",
+      "subcategory": "architecture",
+      "query": "What systems optimization did John Carter and Meridian Systems sign off on?",
+      "gold_sources": [
+        "doc_054.md"
+      ],
+      "split": "test"
+    },
+    {
+      "id": "q_multi_29",
+      "category": "multi_entity",
+      "subcategory": "pilot",
+      "query": "What deployment milestone did David Okafor complete with Cascade Technologies?",
+      "gold_sources": [
+        "doc_105.md"
+      ],
+      "split": "test"
+    },
+    {
+      "id": "q_single_03",
+      "category": "single_entity",
+      "subcategory": "incident",
+      "query": "What caused the production outage documented for Project Halcyon?",
+      "gold_sources": [
+        "doc_032.md"
+      ],
+      "split": "test"
+    },
+    {
+      "id": "q_single_07",
+      "category": "single_entity",
+      "subcategory": "security",
+      "query": "What compliance control was recorded in the Project Halcyon security audit?",
+      "gold_sources": [
+        "doc_072.md"
+      ],
+      "split": "test"
+    },
+    {
+      "id": "q_single_08",
+      "category": "single_entity",
+      "subcategory": "security",
+      "query": "What compliance control was recorded in the Project Atlas security audit?",
+      "gold_sources": [
+        "doc_079.md"
+      ],
+      "split": "test"
+    },
+    {
+      "id": "q_single_09",
+      "category": "single_entity",
+      "subcategory": "vendor",
+      "query": "What vendor contract clause was agreed with Vertex Holdings?",
+      "gold_sources": [
+        "doc_043.md"
+      ],
+      "split": "test"
+    },
+    {
+      "id": "q_single_10",
+      "category": "single_entity",
+      "subcategory": "security",
+      "query": "What compliance control was recorded in the Project Solis security audit?",
+      "gold_sources": [
+        "doc_082.md"
+      ],
+      "split": "test"
+    },
+    {
+      "id": "q_single_11",
+      "category": "single_entity",
+      "subcategory": "incident",
+      "query": "What caused the production outage documented for Project Ember?",
+      "gold_sources": [
+        "doc_023.md"
+      ],
+      "split": "test"
+    },
+    {
+      "id": "q_single_12",
+      "category": "single_entity",
+      "subcategory": "architecture",
+      "query": "What latency or design optimization was approved by Priya?",
+      "gold_sources": [
+        "doc_056.md"
+      ],
+      "split": "test"
+    },
+    {
+      "id": "q_single_14",
+      "category": "single_entity",
+      "subcategory": "budget",
+      "query": "What spend adjustment was recorded in the Project Halcyon budget review?",
+      "gold_sources": [
+        "doc_007.md"
+      ],
+      "split": "test"
+    },
+    {
+      "id": "q_single_15",
+      "category": "single_entity",
+      "subcategory": "budget",
+      "query": "What spend adjustment was recorded in the Project Larch budget review?",
+      "gold_sources": [
+        "doc_003.md"
+      ],
+      "split": "test"
+    },
+    {
+      "id": "q_single_17",
+      "category": "single_entity",
+      "subcategory": "security",
+      "query": "What compliance control was recorded in the Project Larch security audit?",
+      "gold_sources": [
+        "doc_077.md"
+      ],
+      "split": "test"
+    },
+    {
+      "id": "q_single_18",
+      "category": "single_entity",
+      "subcategory": "budget",
+      "query": "What spend adjustment was recorded in the Project Solis budget review?",
+      "gold_sources": [
+        "doc_016.md"
+      ],
+      "split": "test"
+    },
+    {
+      "id": "q_single_19",
+      "category": "single_entity",
+      "subcategory": "incident",
+      "query": "What caused the production outage documented for Project Solis?",
+      "gold_sources": [
+        "doc_033.md"
+      ],
+      "split": "test"
+    },
+    {
+      "id": "q_single_20",
+      "category": "single_entity",
+      "subcategory": "architecture",
+      "query": "What latency or design optimization was approved by Prof. Alvarez?",
+      "gold_sources": [
+        "doc_060.md"
+      ],
+      "split": "test"
+    },
+    {
+      "id": "q_single_22",
+      "category": "single_entity",
+      "subcategory": "incident",
+      "query": "What caused the production outage documented for Codename Zephyr?",
+      "gold_sources": [
+        "doc_035.md"
+      ],
+      "split": "test"
+    },
+    {
+      "id": "q_single_23",
+      "category": "single_entity",
+      "subcategory": "budget",
+      "query": "What spend adjustment was recorded in the Project Larch budget review?",
+      "gold_sources": [
+        "doc_012.md"
+      ],
+      "split": "test"
+    },
+    {
+      "id": "q_single_25",
+      "category": "single_entity",
+      "subcategory": "pilot",
+      "query": "What rollout milestone was completed for Codename Zephyr?",
+      "gold_sources": [
+        "doc_104.md"
+      ],
+      "split": "test"
+    },
+    {
+      "id": "q_single_26",
+      "category": "single_entity",
+      "subcategory": "pilot",
+      "query": "What rollout milestone was completed for Operation Kestrel?",
+      "gold_sources": [
+        "doc_098.md"
+      ],
+      "split": "test"
+    },
+    {
+      "id": "q_single_27",
+      "category": "single_entity",
+      "subcategory": "architecture",
+      "query": "What latency or design optimization was approved by Alice Smith?",
+      "gold_sources": [
+        "doc_057.md"
+      ],
+      "split": "test"
+    },
+    {
+      "id": "q_single_28",
+      "category": "single_entity",
+      "subcategory": "budget",
+      "query": "What spend adjustment was recorded in the Operation Kestrel budget review?",
+      "gold_sources": [
+        "doc_017.md"
+      ],
+      "split": "test"
+    },
+    {
+      "id": "q_single_29",
+      "category": "single_entity",
+      "subcategory": "security",
+      "query": "What compliance control was recorded in the Project Ember security audit?",
+      "gold_sources": [
+        "doc_076.md"
+      ],
+      "split": "test"
+    },
+    {
+      "id": "q_time_01",
+      "category": "time_sensitive",
+      "subcategory": "release date",
+      "query": "What is the latest release date decision for Project Atlas?",
+      "gold_sources": [
+        "doc_111.md"
+      ],
+      "split": "test"
+    },
+    {
+      "id": "q_time_02",
+      "category": "time_sensitive",
+      "subcategory": "storage backend",
+      "query": "What is the latest storage backend decision for Project Borealis?",
+      "gold_sources": [
+        "doc_113.md"
+      ],
+      "split": "test"
+    },
+    {
+      "id": "q_time_04",
+      "category": "time_sensitive",
+      "subcategory": "p95 latency SLO",
+      "query": "What is the latest p95 latency SLO decision for Project Halcyon?",
+      "gold_sources": [
+        "doc_117.md"
+      ],
+      "split": "test"
+    },
+    {
+      "id": "q_time_05",
+      "category": "time_sensitive",
+      "subcategory": "pilot customer count",
+      "query": "What is the latest pilot customer count decision for Project Solis?",
+      "gold_sources": [
+        "doc_119.md"
+      ],
+      "split": "test"
+    },
+    {
+      "id": "q_time_06",
+      "category": "time_sensitive",
+      "subcategory": "chunk size setting",
+      "query": "What is the latest chunk size setting decision for Operation Kestrel?",
+      "gold_sources": [
+        "doc_121.md"
+      ],
+      "split": "test"
+    },
+    {
+      "id": "q_time_08",
+      "category": "time_sensitive",
+      "subcategory": "licensing tier",
+      "query": "What is the latest licensing tier decision for Codename Vertex?",
+      "gold_sources": [
+        "doc_125.md"
+      ],
+      "split": "test"
+    },
+    {
+      "id": "q_time_11",
+      "category": "time_sensitive",
+      "subcategory": "support response SLA",
+      "query": "What is the latest support response SLA decision for Project Ember?",
+      "gold_sources": [
+        "doc_131.md"
+      ],
+      "split": "test"
+    },
+    {
+      "id": "q_time_12",
+      "category": "time_sensitive",
+      "subcategory": "abstention threshold",
+      "query": "What is the latest abstention threshold decision for Project Omega?",
+      "gold_sources": [
+        "doc_133.md"
+      ],
+      "split": "test"
+    },
+    {
+      "id": "q_time_14",
+      "category": "time_sensitive",
+      "subcategory": "graph visualization",
+      "query": "What is the latest graph visualization decision for Project Borealis?",
+      "gold_sources": [
+        "doc_137.md"
+      ],
+      "split": "test"
+    },
+    {
+      "id": "q_time_15",
+      "category": "time_sensitive",
+      "subcategory": "quarterly cloud spend",
+      "query": "What is the latest quarterly cloud spend decision for Project Nimbus?",
+      "gold_sources": [
+        "doc_139.md"
+      ],
+      "split": "test"
+    },
+    {
+      "id": "q_time_16",
+      "category": "time_sensitive",
+      "subcategory": "PDF ingestion engine",
+      "query": "What is the latest PDF ingestion engine decision for Project Halcyon?",
+      "gold_sources": [
+        "doc_141.md"
+      ],
+      "split": "test"
+    },
+    {
+      "id": "q_time_17",
+      "category": "time_sensitive",
+      "subcategory": "MCP transport mode",
+      "query": "What is the latest MCP transport mode decision for Project Solis?",
+      "gold_sources": [
+        "doc_143.md"
+      ],
+      "split": "test"
+    },
+    {
+      "id": "q_time_18",
+      "category": "time_sensitive",
+      "subcategory": "onboarding buddy",
+      "query": "What is the latest onboarding buddy decision for Operation Kestrel?",
+      "gold_sources": [
+        "doc_145.md"
+      ],
+      "split": "test"
+    },
+    {
+      "id": "q_time_20",
+      "category": "time_sensitive",
+      "subcategory": "OCR language pack",
+      "query": "What is the latest OCR language pack decision for Codename Vertex?",
+      "gold_sources": [
+        "doc_149.md"
+      ],
+      "split": "test"
+    },
+    {
+      "id": "q_time_23",
+      "category": "time_sensitive",
+      "subcategory": "key rotation period",
+      "query": "What is the latest key rotation period decision for Project Ember?",
+      "gold_sources": [
+        "doc_155.md"
+      ],
+      "split": "test"
+    },
+    {
+      "id": "q_time_25",
+      "category": "time_sensitive",
+      "subcategory": "watcher debounce",
+      "query": "What is the latest watcher debounce decision for Project Atlas?",
+      "gold_sources": [
+        "doc_159.md"
+      ],
+      "split": "test"
+    },
+    {
+      "id": "q_time_26",
+      "category": "time_sensitive",
+      "subcategory": "CSV parser policy",
+      "query": "What is the latest CSV parser policy decision for Project Borealis?",
+      "gold_sources": [
+        "doc_161.md"
+      ],
+      "split": "test"
+    },
+    {
+      "id": "q_time_27",
+      "category": "time_sensitive",
+      "subcategory": "audit log retention",
+      "query": "What is the latest audit log retention decision for Project Nimbus?",
+      "gold_sources": [
+        "doc_163.md"
+      ],
+      "split": "test"
+    },
+    {
+      "id": "q_time_28",
+      "category": "time_sensitive",
+      "subcategory": "daemon memory cap",
+      "query": "What is the latest daemon memory cap decision for Project Halcyon?",
+      "gold_sources": [
+        "doc_165.md"
+      ],
+      "split": "test"
+    },
+    {
+      "id": "q_time_29",
+      "category": "time_sensitive",
+      "subcategory": "pricing model",
+      "query": "What is the latest pricing model decision for Project Solis?",
+      "gold_sources": [
+        "doc_167.md"
+      ],
+      "split": "test"
+    }
+  ]
+}

@@ -39,14 +39,13 @@ class Config:
     # Semantic dominates; temporal/relational are re-ranking boosts. Tuned on the
     # eval set in eval/ (Recall@10 >= 0.85). Override per-call via `upii ask` flags.
     fusion_weight_semantic: float = 1.0
-    fusion_weight_temporal: float = 0.25
-    # Relational defaults to 0.0: ingestion now populates the knowledge graph, so the
-    # signal is LIVE and available (raise it via `upii ask --w-relational`), but on the
-    # retrieval eval it is not yet net-positive — boosting on a non-discriminating query
-    # entity (e.g. the product's own name) can displace a better semantic hit, dipping
-    # Recall@1 while Recall@10 holds. Kept at 0 until it is tuned to help on the
-    # retrieval eval.
-    fusion_weight_relational: float = 0.0
+    fusion_weight_temporal: float = 0.10
+    # Relational enabled at 0.15 (D-1): IDF-weighted multi-entity accumulation with a
+    # >15% corpus-frequency stop-entity guard. The dev-split grid of the fusion
+    # benchmark selects 0.35. 0.15 is the largest grid value that leaves the original
+    # 12-query retrieval eval unregressed (0.20 and above drop its Recall@1 from 0.833
+    # to 0.750). The pull request reports results at both settings.
+    fusion_weight_relational: float = 0.15
     # Recency / calendar-proximity half-life in days: a chunk/event this old
     # contributes half of a fresh one to the temporal signal.
     temporal_halflife_days: float = 30.0

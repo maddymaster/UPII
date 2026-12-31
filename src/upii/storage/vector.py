@@ -13,6 +13,7 @@ from datetime import datetime, timedelta
 from upii.core.config import config
 from upii.core.types import Chunk
 from upii.core.errors import StorageError
+from upii.core.timeutil import naive_utc_now, stored_timestamp_iso
 
 logger = logging.getLogger("upii.vector")
 
@@ -230,7 +231,8 @@ class LocalVectorStore:
                 "vector": c.embedding,
                 "text": c.text,
                 "doc_id": c.doc_hash,
-                "timestamp": datetime.now().isoformat()
+                "timestamp": (stored_timestamp_iso(c.timestamp) if c.timestamp else None)
+                or naive_utc_now().isoformat()
             })
             
         if not data:

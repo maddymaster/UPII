@@ -19,6 +19,7 @@ from typing import List, Optional
 
 from upii.core.types import Document, Chunk
 from upii.ingestion.identity import doc_id_for
+from upii.core.timeutil import document_datetime_to_naive_utc
 from upii.analysis.entity_extractor import EntityExtractor
 
 # One shared extractor: its regexes compile once, and it is stateless per call.
@@ -86,8 +87,17 @@ def _ingest_core(doc, db, vector_store, embedder, chunker, force, flush=None):
     chunks = chunker.chunk(doc)
     texts = [c.text for c in chunks]
     embeddings = embedder.embed(texts) if texts else []
+    # One convention for every stored document timestamp: naive UTC. Frontmatter
+    # dates may carry an offset (e.g. "...Z"), file mtimes are local wall-clock time.
+    if doc.created_at is not None:
+        normalised = document_datetime_to_naive_utc(doc.created_at)
+        if normalised is not None:
+            doc.created_at = normalised
+    doc_ts = doc.created_at.isoformat() if doc.created_at is not None else None
     for i, chunk in enumerate(chunks):
         chunk.embedding = embeddings[i]
+        if chunk.timestamp is None and doc_ts is not None:
+            chunk.timestamp = doc_ts
 
     # 4. Store metadata.
     db.upsert_document(doc, doc_id)

@@ -118,8 +118,8 @@ def test_config_snapshot_reflects_live_config(monkeypatch):
     before = config_snapshot()
     assert before["fusion_weights"] == {
         "semantic": 1.0,
-        "temporal": 0.25,
-        "relational": 0.0,  # relational live but weight-0 by default (Phase 4); not yet net-positive
+        "temporal": 0.10,
+        "relational": 0.15,  # D-1: IDF multi-entity relational + temporal fusion enabled
     }, "defaults changed — update this pin and re-run the eval so REPORT.md matches"
 
     # A changed weight must show up in the snapshot AND move the fingerprint.

@@ -381,7 +381,7 @@ class DB:
                     doc.source_type,
                     doc.created_at,
                     doc.content_hash,
-                    json.dumps(doc.metadata)
+                    json.dumps(doc.metadata, default=str)
                 )
             )
             conn.commit()
@@ -690,6 +690,15 @@ class DB:
                 (edge_id, entity_id, chunk_hash, source_doc_id, context, confidence)
             )
             conn.commit()
+        finally:
+            conn.close()
+
+    def get_chunk_count(self) -> int:
+        """Total number of distinct indexed chunks (used for entity IDF weighting)."""
+        conn = self.get_connection()
+        try:
+            row = conn.execute("SELECT COUNT(DISTINCT chunk_id) FROM chunks").fetchone()
+            return int(row[0]) if row and row[0] else 0
         finally:
             conn.close()
 
