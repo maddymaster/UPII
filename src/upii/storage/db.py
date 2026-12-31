@@ -98,6 +98,20 @@ class DB:
             """,
             "CREATE INDEX IF NOT EXISTS idx_docs_hash ON documents(content_hash);",
             "CREATE INDEX IF NOT EXISTS idx_docs_path ON documents(source_path);",
+            # Other files holding the same bytes as a stored document. documents.source_path
+            # is one of the paths; every further copy has a row here, so that editing or
+            # removing one copy does not take the content away from the others.
+            """
+            CREATE TABLE IF NOT EXISTS document_aliases (
+                source_path TEXT NOT NULL,
+                doc_id TEXT NOT NULL,
+                PRIMARY KEY (source_path, doc_id)
+            );
+            """,
+            "CREATE INDEX IF NOT EXISTS idx_aliases_doc ON document_aliases(doc_id);",
+            # Documents whose metadata is stored but whose vectors are not written yet.
+            # A row left behind by a failed or killed ingest means "index this again".
+            "CREATE TABLE IF NOT EXISTS unindexed_documents (doc_id TEXT PRIMARY KEY);",
             CHUNKS_TABLE.format(name="chunks"),
             "CREATE INDEX IF NOT EXISTS idx_chunks_doc ON chunks(doc_id);",
             TASKS_TABLE.format(name="tasks"),
@@ -363,10 +377,26 @@ class DB:
             conn.close()
 
     def upsert_document(self, doc: Document, doc_id: str) -> str:
+        """Store the document row and mark it unindexed, in one transaction.
+
+        The caller clears the mark with :meth:`mark_indexed` once the vectors are
+        written. If the content was stored under another path, that path is kept as an
+        alias.
+        """
         conn = self.get_connection()
         cursor = conn.cursor()
         
         try:
+            cursor.execute("INSERT OR IGNORE INTO unindexed_documents (doc_id) VALUES (?)", (doc_id,))
+            cursor.execute(
+                "INSERT OR IGNORE INTO document_aliases (source_path, doc_id) "
+                "SELECT source_path, doc_id FROM documents WHERE doc_id = ? AND source_path <> ?",
+                (doc_id, doc.path),
+            )
+            cursor.execute(
+                "DELETE FROM document_aliases WHERE doc_id = ? AND source_path = ?",
+                (doc_id, doc.path),
+            )
             cursor.execute(
                 """
                 INSERT INTO documents (doc_id, source_path, source_type, created_at, content_hash, metadata)
@@ -416,7 +446,8 @@ class DB:
             conn.close()
 
     def get_documents_by_path(self, source_path: str) -> List[Dict[str, str]]:
-        """Return [{doc_id, content_hash}] for every document stored at a path.
+        """Return [{doc_id, content_hash}] for every document stored at a path,
+        whether the path is the document's own or one of its aliases.
 
         Used by the edit path: a changed file keeps its ``source_path`` but gets a
         new ``content_hash``, so we look up prior versions by path to clean them up.
@@ -426,13 +457,99 @@ class DB:
         cursor = conn.cursor()
         try:
             cursor.execute(
-                "SELECT doc_id, content_hash FROM documents WHERE source_path = ?",
-                (source_path,),
+                "SELECT doc_id, content_hash FROM documents WHERE source_path = ? "
+                "UNION "
+                "SELECT d.doc_id, d.content_hash FROM document_aliases a "
+                "JOIN documents d ON d.doc_id = a.doc_id WHERE a.source_path = ?",
+                (source_path, source_path),
             )
             return [
                 {"doc_id": row["doc_id"], "content_hash": row["content_hash"]}
                 for row in cursor.fetchall()
             ]
+        finally:
+            conn.close()
+
+    def add_document_path(self, doc_id: str, source_path: str) -> None:
+        """Record that the file at ``source_path`` also holds this document's bytes.
+        No-op for a path the document already has."""
+        conn = self.get_connection()
+        try:
+            conn.execute(
+                "INSERT OR IGNORE INTO document_aliases (source_path, doc_id) "
+                "SELECT ?, doc_id FROM documents WHERE doc_id = ? AND source_path <> ?",
+                (source_path, doc_id, source_path),
+            )
+            conn.commit()
+        except sqlite3.Error as e:
+            raise StorageError(f"Failed to add document path: {e}")
+        finally:
+            conn.close()
+
+    def release_document_path(self, doc_id: str, source_path: str) -> bool:
+        """Drop ``source_path`` from a document that other paths still hold.
+
+        Returns True if another path keeps the document. Returns False, changing
+        nothing, if ``source_path`` is its last path: the caller then deletes it. When
+        the document's own path is released, the alias that sorts first replaces it.
+        """
+        conn = self.get_connection()
+        try:
+            other = conn.execute(
+                "SELECT MIN(source_path) FROM document_aliases WHERE doc_id = ? AND source_path <> ?",
+                (doc_id, source_path),
+            ).fetchone()[0]
+            own = conn.execute(
+                "SELECT source_path FROM documents WHERE doc_id = ?", (doc_id,)
+            ).fetchone()
+            if own is None or (own[0] == source_path and other is None):
+                return False
+            if own[0] == source_path:
+                conn.execute("UPDATE documents SET source_path = ? WHERE doc_id = ?", (other, doc_id))
+                conn.execute(
+                    "DELETE FROM document_aliases WHERE doc_id = ? AND source_path = ?", (doc_id, other)
+                )
+            conn.execute(
+                "DELETE FROM document_aliases WHERE doc_id = ? AND source_path = ?",
+                (doc_id, source_path),
+            )
+            conn.commit()
+            return True
+        except sqlite3.Error as e:
+            raise StorageError(f"Failed to release document path: {e}")
+        finally:
+            conn.close()
+
+    def is_unindexed(self, doc_id: str) -> bool:
+        """True if this document's vectors were never confirmed as written."""
+        conn = self.get_connection()
+        try:
+            return conn.execute(
+                "SELECT 1 FROM unindexed_documents WHERE doc_id = ?", (doc_id,)
+            ).fetchone() is not None
+        finally:
+            conn.close()
+
+    def mark_indexed(self, doc_ids: List[str]) -> None:
+        """Record that these documents' vectors are written."""
+        conn = self.get_connection()
+        try:
+            conn.executemany(
+                "DELETE FROM unindexed_documents WHERE doc_id = ?", [(d,) for d in doc_ids]
+            )
+            conn.commit()
+        except sqlite3.Error as e:
+            raise StorageError(f"Failed to mark documents indexed: {e}")
+        finally:
+            conn.close()
+
+    def delete_tasks_for_doc(self, doc_id: str) -> None:
+        conn = self.get_connection()
+        try:
+            conn.execute("DELETE FROM tasks WHERE source_doc_id = ?", (doc_id,))
+            conn.commit()
+        except sqlite3.Error as e:
+            raise StorageError(f"Failed to delete tasks: {e}")
         finally:
             conn.close()
 
@@ -472,6 +589,8 @@ class DB:
             cursor.execute("DELETE FROM entity_edges WHERE source_doc_id = ?", (doc_id,))
             cursor.execute("DELETE FROM tasks WHERE source_doc_id = ?", (doc_id,))
             cursor.execute("DELETE FROM chunks WHERE doc_id = ?", (doc_id,))
+            cursor.execute("DELETE FROM document_aliases WHERE doc_id = ?", (doc_id,))
+            cursor.execute("DELETE FROM unindexed_documents WHERE doc_id = ?", (doc_id,))
             cursor.execute("DELETE FROM documents WHERE doc_id = ?", (doc_id,))
             conn.commit()
             return {"doc_id": doc_id, "chunk_ids": chunk_ids}

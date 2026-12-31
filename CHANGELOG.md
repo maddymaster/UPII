@@ -30,6 +30,19 @@ Versions remain `0.x` until signed installers ship as `v1.0.0`.
   80 held-out test) and `eval/run_fusion_eval.py`. Recency in that eval is scored against
   the benchmark anchor date (2026-12-30), so its results do not drift over time.
 
+### Fixed
+
+- Editing a file so that its content matches another stored file no longer leaves the
+  file's old text in memory. Ingesting such a file again also clears old text left by
+  earlier versions.
+- Removing or editing one of several files with identical content no longer removes that
+  content from memory while another copy still holds it. Copies ingested before this
+  change are recorded the next time they are ingested.
+- An ingest that stops before its vectors are written (full disk, killed process) is
+  completed by ingesting the same files again; they used to be skipped and stay missing
+  from search. Documents already in this state from earlier versions need
+  `upii ingest <path> --force` once.
+
 ## [0.10.1] - 2026-12-26
 
 ### Docs

@@ -5,9 +5,14 @@ Every place that promotes content into long-term memory (the `ingest` command, t
 semantics are defined once:
 
 - **dedup**   — re-ingesting unchanged bytes is a no-op (same ``content_hash`` present).
+                A second file with the same bytes is recorded as another path of the
+                one stored document.
 - **edit**    — a changed file keeps its path but gets a new ``content_hash``; the prior
                 version at that path (chunks + vectors + metadata) is removed first.
-- **delete**  — removing a file purges its chunks, vectors and metadata.
+- **delete**  — removing a file purges its chunks, vectors and metadata, unless another
+                file still holds the same bytes.
+- **repair**  — a document whose vectors were never written (a failed or killed ingest)
+                is indexed again by the next ingest instead of being skipped.
 
 Identity is content-addressed throughout: ``doc_id = doc_id_for(content_hash)`` and the
 chunk id is a pure function of (chunk text, chunker config). Storage is therefore a pure
@@ -15,7 +20,7 @@ function of the corpus + config — re-ingesting converges to an identical state
 """
 
 from dataclasses import dataclass
-from typing import List, Optional
+from typing import List, Optional, Set, Tuple
 
 from upii.core.types import Document, Chunk
 from upii.ingestion.identity import doc_id_for
@@ -37,20 +42,24 @@ class IngestResult:
     doc_path: Optional[str] = None  # source path, so batch callers can report per-doc
 
 
-def _purge_prior_versions(doc: Document, db, vector_store, before_delete=None) -> int:
+def _purge_prior_versions(doc: Document, db, vector_store, before_delete=None) -> Tuple[int, int]:
     """Remove any document previously stored at ``doc.path`` whose content differs.
 
-    Returns the number of stale chunks purged. This is the edit path: same source
-    path, new content hash.
+    Returns ``(versions, chunks)``: how many earlier versions this path let go of, and
+    how many stale chunks were purged. This is the edit path: same source path, new
+    content hash. A version that another file still holds only loses this path.
 
     ``before_delete`` is called at most once, immediately before the first deletion.
     A batch caller uses it to flush buffered vector writes first: a pending write for
     a document we are about to delete would otherwise land *after* the delete and
     resurrect its vectors.
     """
-    removed = 0
+    versions = removed = 0
     for prior in db.get_documents_by_path(doc.path):
         if prior["content_hash"] == doc.content_hash:
+            continue
+        versions += 1
+        if db.release_document_path(prior["doc_id"], doc.path):
             continue
         if before_delete is not None:
             before_delete()
@@ -59,29 +68,44 @@ def _purge_prior_versions(doc: Document, db, vector_store, before_delete=None) -
         if res:
             vector_store.delete(res["doc_id"])
             removed += len(res["chunk_ids"])
-    return removed
+    return versions, removed
 
 
-def _ingest_core(doc, db, vector_store, embedder, chunker, force, flush=None):
+def _ingest_core(doc, db, vector_store, embedder, chunker, force, flush=None, in_flight=()):
     """Dedup, purge, chunk, embed and write metadata for one document.
 
-    Returns ``(result, chunks_to_index)``. Writing those chunks to the vector store is
-    the caller's job, which is what lets a batch caller amortise vector writes while
-    keeping the dedup / edit / delete semantics defined exactly once, here.
+    Returns ``(result, chunks_to_index)``. Writing those chunks to the vector store,
+    then calling ``db.mark_indexed``, is the caller's job, which is what lets a batch
+    caller amortise vector writes while keeping the dedup / edit / delete semantics
+    defined exactly once, here.
 
     ``flush`` (batch callers only) writes out any buffered vectors; it is invoked
     before anything is deleted, so a buffered write can never resurrect deleted rows.
+    ``in_flight`` holds the doc_ids whose vectors are still in that buffer: they are
+    unindexed, but not because an earlier ingest failed.
     """
     doc_id = doc_id_for(doc.content_hash)
     doc.doc_id = doc_id
 
-    # 1. Dedup: identical bytes already stored -> no-op.
-    if not force and db.get_document_by_hash(doc.content_hash) is not None:
-        return IngestResult(status="skipped", doc_id=doc_id, content_hash=doc.content_hash,
+    stored = db.get_document_by_hash(doc.content_hash)
+    repair = stored is not None and doc_id not in in_flight and db.is_unindexed(doc_id)
+
+    # 1. Dedup: identical bytes already stored -> nothing to write. The file may still
+    #    be new here (a copy) or have held something else before (an edit that made it
+    #    match another file), so record its path and drop its prior version.
+    if stored is not None and not force and not repair:
+        if stored.path != doc.path:
+            db.add_document_path(doc_id, doc.path)
+        versions, removed = _purge_prior_versions(doc, db, vector_store, before_delete=flush)
+        return IngestResult(status="updated" if versions else "skipped", doc_id=doc_id,
+                            content_hash=doc.content_hash, removed_chunks=removed,
                             doc_path=doc.path), []
 
     # 2. Edit: drop any prior version of this file before writing the new one.
-    removed = _purge_prior_versions(doc, db, vector_store, before_delete=flush)
+    versions, removed = _purge_prior_versions(doc, db, vector_store, before_delete=flush)
+    if repair:
+        # The interrupted run may already have extracted tasks; the caller does it again.
+        db.delete_tasks_for_doc(doc_id)
 
     # 3. Chunk + embed.
     chunks = chunker.chunk(doc)
@@ -115,17 +139,17 @@ def _ingest_core(doc, db, vector_store, embedder, chunker, force, flush=None):
     ]
     db.write_entities_for_doc(doc_id, mentions)
 
-    # 5. Only a *forced* re-ingest can reach here with vectors already present for this
-    #    doc_id: doc_id is a pure function of content_hash, and step 1 returns early
-    #    otherwise, so a new or edited document always has a doc_id nobody has indexed.
+    # 5. Only a forced re-ingest or a repair can reach here with vectors already present
+    #    for this doc_id: doc_id is a pure function of content_hash, and step 1 returns
+    #    early otherwise, so a new or edited document always has a doc_id nobody has indexed.
     #    Deleting unconditionally cost ~44% of ingest wall time at 1,200 docs and grew
     #    with index size, because a LanceDB delete rewrites fragments.
-    if force:
+    if force or repair:
         if flush is not None:
             flush()  # never let a buffered write land after this delete
         vector_store.delete(doc_id)
 
-    status = "updated" if removed else "ingested"
+    status = "updated" if versions else "ingested"
     return (
         IngestResult(
             status=status,
@@ -152,6 +176,8 @@ def ingest_document(doc, db, vector_store, embedder, chunker, *, force: bool = F
     result, chunks = _ingest_core(doc, db, vector_store, embedder, chunker, force)
     if chunks:
         vector_store.add(chunks)
+    if result.chunks is not None:
+        db.mark_indexed([result.doc_id])
     return result
 
 
@@ -165,8 +191,9 @@ def ingest_documents(docs, db, vector_store, embedder, chunker, *, force: bool =
     grows with the number already indexed, so per-document appends make ingestion
     degrade super-linearly; batching collapses that term.
 
-    Vectors are always flushed before returning, including on error, so the store is
-    never left behind the metadata.
+    Vectors are always flushed before returning, including on error. If a flush fails or
+    the process is killed first, the affected documents stay marked unindexed and the
+    next ingest of the same files indexes them again.
 
     ``on_result`` is called with each :class:`IngestResult` as it completes, so callers
     can report progress without waiting for the whole batch.
@@ -176,24 +203,30 @@ def ingest_documents(docs, db, vector_store, embedder, chunker, *, force: bool =
     exceptions propagate.
     """
     pending: List[Chunk] = []
+    in_flight: Set[str] = set()  # doc_ids stored in SQLite whose vectors are in `pending`
 
     def flush():
         if pending:
             vector_store.add(list(pending))
             pending.clear()
+        if in_flight:
+            db.mark_indexed(sorted(in_flight))
+            in_flight.clear()
 
     results = []
     try:
         for doc in docs:
             try:
                 result, chunks = _ingest_core(doc, db, vector_store, embedder, chunker, force,
-                                              flush=flush)
+                                              flush=flush, in_flight=in_flight)
             except Exception as exc:  # noqa: BLE001 - caller decides the policy
                 if on_error is None:
                     raise
                 on_error(doc, exc)
                 continue
             pending.extend(chunks)
+            if result.chunks is not None:
+                in_flight.add(result.doc_id)
             results.append(result)
             if on_result is not None:
                 on_result(result)
@@ -208,7 +241,7 @@ def remove_document(db, vector_store, *, path: Optional[str] = None, content_has
     """Remove document(s) and their chunks/vectors/metadata.
 
     Provide ``path`` (removes every version stored at that path — the delete-a-file
-    case) or ``content_hash`` (removes one specific version). Returns the number of
+    case; a version another file still holds only loses this path) or ``content_hash`` (removes one specific version). Returns the number of
     chunks purged.
     """
     if path is None and content_hash is None:
@@ -218,7 +251,8 @@ def remove_document(db, vector_store, *, path: Optional[str] = None, content_has
     if content_hash is not None:
         hashes = [content_hash]
     else:
-        hashes = [d["content_hash"] for d in db.get_documents_by_path(path)]
+        hashes = [d["content_hash"] for d in db.get_documents_by_path(path)
+                  if not db.release_document_path(d["doc_id"], path)]
 
     removed = 0
     for h in hashes:

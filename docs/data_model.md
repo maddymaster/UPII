@@ -88,13 +88,13 @@ CREATE TABLE IF NOT EXISTS query_logs (
 ## 3. Interfaces & Invariants
 
 ### Document Invariants
-1.  **Content Uniqueness**: `content_hash` MUST be unique. If a user ingests `note_A.txt` and `note_B.txt` containing identical text, only ONE `documents` row exists (the first one). The second file is effectively a "pointer" to the existing content, or usage logic must decide to update the `source_path` to the most recent one.
-    *   *Decision for v0.5*: If hash exists, specific logic (e.g. "update path") is triggered, but no new row is created.
+1.  **Content Uniqueness**: `content_hash` MUST be unique. If a user ingests `note_A.txt` and `note_B.txt` containing identical text, only ONE `documents` row exists. Its `source_path` is one of the files; each other file has a row in `document_aliases (source_path, doc_id)`.
+    *   Editing or removing one of the files releases only its path. The document is deleted when its last path is released.
 2.  **Immutability**: Once ingested, `documents.text` (implied via chunks) does not change. If a file changes, it is a NEW ingestion event (new hash). Old version might be pruned or kept as history (pruning preferred for v0.5).
 
 ### Chunk & Embedding Linkage
 *   **Linkage Rule**: `chunks.chunk_id` == `VectorDB.id`.
-*   **Consistency**: A transaction must ensure that if a row is added to `chunks`, the corresponding vector is added to LanceDB. If one fails, both roll back.
+*   **Consistency**: SQLite and LanceDB share no transaction. A document is listed in `unindexed_documents` in the same transaction that stores its row, and removed from it once its vectors are written. A document still listed after a failed or killed ingest is indexed again by the next ingest of that content, not skipped.
 *   **Deletion**: Deleting a `document` cascades to `chunks` (SQL). Application logic must explicitly delete corresponding IDs from LanceDB using the list of deleted `chunk_id`s.
 
 ---

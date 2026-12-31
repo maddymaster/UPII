@@ -297,9 +297,10 @@ Every write path — `ingest`, watch-approve — flows through a single determin
 
 - **Identity is content-addressed.** `doc_id = hash(content)`, `chunk_id = hash(chunk_text, config)`. No random UUIDs, no wall-clock, no path dependence. Same input ⇒ same memory state.
 - **Per-document chunk isolation.** Chunk rows are keyed by `(chunk_id, doc_id)`. Shared text keeps a separate row per document, so delete and edit stay scoped to that file.
-- **Dedup** — re-ingesting unchanged bytes is a no-op.
+- **Dedup** — re-ingesting unchanged bytes is a no-op. Files with identical bytes share one stored document that remembers every path, so editing or removing one copy keeps the others.
 - **Edit** — a changed file re-chunks only what changed; unchanged chunk hashes stay stable; the prior version (chunks + vectors + metadata) is purged.
 - **Delete** — removal cleans chunks, vectors, and metadata together.
+- **Repair** — if an ingest is interrupted before its vectors are written, ingesting the same files again completes it.
 
 Reproduce it yourself:
 
