@@ -76,9 +76,10 @@ class CalendarConnector:
                     db = DB()
                     db.init_db()
                     db.add_calendar_event(event)
+                    count += 1
                 else:
-                    self._route_to_staging(event, file_path)
-                count += 1
+                    if self._route_to_staging(event, file_path):
+                        count += 1
 
             logger.info(f"Parsed {count} calendar events from {file_path}")
         except Exception as e:
@@ -86,8 +87,12 @@ class CalendarConnector:
 
         return count
 
-    def _route_to_staging(self, event: Dict, file_path: str) -> None:
-        """Write a parsed calendar event to the staging inbox instead of LTM."""
+    def _route_to_staging(self, event: Dict, file_path: str) -> bool:
+        """Write a parsed calendar event to the staging inbox instead of LTM.
+
+        Returns True if newly staged, False if an identical (file_path, content_hash)
+        was already staged (idempotent re-capture).
+        """
         staging = self._staging_db()
         participants = list(event.get("participants", []))
         attendees_str = ", ".join(participants)
@@ -109,11 +114,14 @@ class CalendarConnector:
         content_hash = __import__("hashlib").sha256(
             content.encode("utf-8")
         ).hexdigest()
+        if staging.has_staged_content(file_path, content_hash):
+            return False
         # The event and its content in one transaction, so the inbox can never see (and
         # approve or reject) an event whose content is not written yet.
         staging.add_event_with_staging_doc(
             "created", file_path, content, content_hash, meta
         )
+        return True
 
     def parse_to_items(self, file_path: str) -> List[Dict]:
         """Parse but don't write — returns list of item dicts for testing."""
