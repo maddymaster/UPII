@@ -2,7 +2,6 @@ import sqlite3
 import json
 import uuid
 import hashlib
-from contextlib import contextmanager, nullcontext
 from typing import Optional, Dict, Any, List
 from datetime import datetime
 from upii.core.config import config
@@ -73,31 +72,6 @@ class DB:
     
     def get_connection(self) -> sqlite3.Connection:
         return sqlite3.connect(self.path)
-
-    @contextmanager
-    def transaction(self, exclusive: bool = False):
-        """One connection for several writes: all of them are committed, or none.
-
-        With ``exclusive`` the database is locked before anything is written, so a reader
-        or writer elsewhere stops the caller at the start and never at the commit."""
-        conn = self.get_connection()
-        try:
-            if exclusive:
-                try:
-                    conn.execute("BEGIN EXCLUSIVE")
-                except sqlite3.Error as e:
-                    raise StorageError(f"The database is in use; nothing was changed: {e}")
-            yield conn
-            conn.commit()
-        except BaseException:
-            conn.rollback()
-            raise
-        finally:
-            conn.close()
-
-    def _writer(self, conn: Optional[sqlite3.Connection]):
-        """The caller's open transaction, or a new one for a single write."""
-        return self.transaction() if conn is None else nullcontext(conn)
 
     def init_db(self):
         """Initialize tables based on data model."""
@@ -404,88 +378,64 @@ class DB:
         finally:
             conn.close()
 
-    def upsert_document(self, doc: Document, doc_id: str, index_stamp: Optional[str] = None,
-                        conn: Optional[sqlite3.Connection] = None) -> str:
-        """Store a document row. ``index_stamp`` records what its vectors were made with;
-        it is kept in the metadata and replaces any value the file itself brought.
-        Storing the same content again refreshes its metadata."""
+    def upsert_document(self, doc: Document, doc_id: str, index_stamp: Optional[str] = None) -> str:
+        """Store a document row. ``index_stamp`` records what its vectors were made with; it
+        is kept in the metadata of a new row and replaces any value the file itself brought."""
         metadata = dict(doc.metadata or {})
         metadata.pop(_INDEX_STAMP, None)
         if index_stamp is not None:
             metadata[_INDEX_STAMP] = index_stamp
+        conn = self.get_connection()
+        cursor = conn.cursor()
+        
         try:
-            with self._writer(conn) as db:
-                db.execute(
-                    """
-                    INSERT INTO documents (doc_id, source_path, source_type, created_at, content_hash, metadata)
-                    VALUES (?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(content_hash) DO UPDATE SET
-                        source_path=excluded.source_path,
-                        modified_at=CURRENT_TIMESTAMP,
-                        metadata=excluded.metadata
-                    """,
-                    (
-                        doc_id,
-                        doc.path,
-                        doc.source_type,
-                        doc.created_at,
-                        doc.content_hash,
-                        json.dumps(metadata, default=str)
-                    )
+            cursor.execute(
+                """
+                INSERT INTO documents (doc_id, source_path, source_type, created_at, content_hash, metadata)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(content_hash) DO UPDATE SET
+                    source_path=excluded.source_path,
+                    modified_at=CURRENT_TIMESTAMP
+                """,
+                (
+                    doc_id,
+                    doc.path,
+                    doc.source_type,
+                    doc.created_at,
+                    doc.content_hash,
+                    json.dumps(metadata, default=str)
                 )
+            )
+            conn.commit()
             return doc_id
         except sqlite3.Error as e:
             raise StorageError(f"Failed to upsert document: {e}")
+        finally:
+            conn.close()
 
-    def add_chunks(self, chunks: List[Chunk], replace_doc_id: Optional[str] = None,
-                   conn: Optional[sqlite3.Connection] = None):
-        """Store chunk rows. With ``replace_doc_id``, that document's existing rows are
-        dropped in the same transaction, so none from an earlier chunking stay behind, and
-        its tasks move to the chunk that now holds their text."""
-        rows = [
-            (c.chunk_hash, c.doc_hash, c.index, c.text, 0, c.start_char, c.end_char)
-            for c in chunks
-        ]
+    def add_chunks(self, chunks: List[Chunk]):
+        conn = self.get_connection()
+        cursor = conn.cursor()
+        
         try:
-            with self._writer(conn) as db:
-                if replace_doc_id is not None:
-                    self._move_tasks(db, replace_doc_id, chunks)
-                    db.execute("DELETE FROM chunks WHERE doc_id = ?", (replace_doc_id,))
-                db.executemany(
-                    """
-                    INSERT OR REPLACE INTO chunks (chunk_id, doc_id, chunk_index, text, token_count, start_offset, end_offset)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    rows,
-                )
+            # Revert to standard insert without category column
+            data_standard = [
+                (c.chunk_hash, c.doc_hash, c.index, c.text, 0, c.start_char, c.end_char) 
+                for c in chunks
+            ]
+
+            cursor.executemany(
+                """
+                INSERT OR REPLACE INTO chunks (chunk_id, doc_id, chunk_index, text, token_count, start_offset, end_offset)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                data_standard
+            )
+            conn.commit()
         except sqlite3.Error as e:
             raise StorageError(f"Failed to add chunks: {e}")
-
-    @staticmethod
-    def _move_tasks(db: sqlite3.Connection, doc_id: str, chunks: List[Chunk]) -> None:
-        """Point a document's tasks at its new chunks, keeping their id and status.
-
-        A task goes to the chunk that now lists its line. One that no line matches stays
-        where it is, or moves to the nearest chunk, preferring those that hold its words."""
-        if not db.execute("SELECT 1 FROM chunks WHERE doc_id = ? LIMIT 1", (doc_id,)).fetchone():
-            return  # a new document: nothing to move
-        if not chunks:
-            db.execute("DELETE FROM tasks WHERE source_doc_id = ?", (doc_id,))
-            return
-        from upii.analysis.nlp import TaskExtractor
-
-        stored = _stored_tasks(db, doc_id)
-        pairs, _ = _pair_tasks(TaskExtractor().extract(chunks), stored)
-        moved = {old[0]: task.source_chunk_id for task, old in pairs}
-        new_ids = {c.chunk_hash for c in chunks}
-        for task_id, description, chunk_id, start, end in stored:
-            if task_id not in moved and chunk_id not in new_ids:
-                moved[task_id] = max(
-                    [c for c in chunks if description in c.text] or chunks,
-                    key=lambda c: min(c.end_char, end or 0) - max(c.start_char, start or 0),
-                ).chunk_hash
-        db.executemany("UPDATE tasks SET source_chunk_id = ? WHERE task_id = ?",
-                       [(chunk_id, task_id) for task_id, chunk_id in moved.items()])
+        finally:
+            conn.close()
 
     def get_documents_by_path(self, source_path: str) -> List[Dict[str, str]]:
         """Return [{doc_id, content_hash}] for every document stored at a path.
@@ -518,8 +468,7 @@ class DB:
         finally:
             conn.close()
 
-    def delete_document(self, content_hash: str,
-                        conn: Optional[sqlite3.Connection] = None) -> Optional[Dict[str, Any]]:
+    def delete_document(self, content_hash: str) -> Optional[Dict[str, Any]]:
         """Remove a document and everything anchored to it, by content hash.
 
         Deletes the document row, its chunks, and any entity edges / tasks that
@@ -527,22 +476,31 @@ class DB:
         explicitly.) Returns ``{"doc_id", "chunk_ids"}`` so the caller can purge the
         matching vectors, or ``None`` if no such document exists.
         """
+        conn = self.get_connection()
+        conn.row_factory = sqlite3.Row
+        cursor = conn.cursor()
         try:
-            with self._writer(conn) as db:
-                row = db.execute("SELECT doc_id FROM documents WHERE content_hash = ?",
-                                 (content_hash,)).fetchone()
-                if not row:
-                    return None
-                doc_id = row[0]
-                chunk_ids = [r[0] for r in db.execute(
-                    "SELECT chunk_id FROM chunks WHERE doc_id = ?", (doc_id,))]
-                db.execute("DELETE FROM entity_edges WHERE source_doc_id = ?", (doc_id,))
-                db.execute("DELETE FROM tasks WHERE source_doc_id = ?", (doc_id,))
-                db.execute("DELETE FROM chunks WHERE doc_id = ?", (doc_id,))
-                db.execute("DELETE FROM documents WHERE doc_id = ?", (doc_id,))
-                return {"doc_id": doc_id, "chunk_ids": chunk_ids}
+            cursor.execute(
+                "SELECT doc_id FROM documents WHERE content_hash = ?", (content_hash,)
+            )
+            row = cursor.fetchone()
+            if not row:
+                return None
+            doc_id = row["doc_id"]
+
+            cursor.execute("SELECT chunk_id FROM chunks WHERE doc_id = ?", (doc_id,))
+            chunk_ids = [r[0] for r in cursor.fetchall()]
+
+            cursor.execute("DELETE FROM entity_edges WHERE source_doc_id = ?", (doc_id,))
+            cursor.execute("DELETE FROM tasks WHERE source_doc_id = ?", (doc_id,))
+            cursor.execute("DELETE FROM chunks WHERE doc_id = ?", (doc_id,))
+            cursor.execute("DELETE FROM documents WHERE doc_id = ?", (doc_id,))
+            conn.commit()
+            return {"doc_id": doc_id, "chunk_ids": chunk_ids}
         except sqlite3.Error as e:
             raise StorageError(f"Failed to delete document: {e}")
+        finally:
+            conn.close()
 
     def get_chunks_by_author(self, author: str, limit: int = 3) -> List[str]:
         """Return chunk texts from documents whose metadata.author == author.
@@ -571,22 +529,22 @@ class DB:
             conn.close()
 
     def add_tasks(self, tasks: List[Task]):
-        """Store tasks. One that is already stored is left as it is, so a forced ingest
-        neither repeats it nor resets its status. Each stored task stands for one new one:
-        the one at its place in the document, or else in its chunk, with the same words."""
+        conn = self.get_connection()
+        cursor = conn.cursor()
         try:
-            with self.transaction() as db:
-                new = []
-                for doc_id in {t.source_doc_id for t in tasks}:
-                    new += _pair_tasks([t for t in tasks if t.source_doc_id == doc_id],
-                                       _stored_tasks(db, doc_id))[1]
-                db.executemany(
-                    "INSERT OR IGNORE INTO tasks (task_id, description, status, source_chunk_id, source_doc_id) VALUES (?, ?, ?, ?, ?)",
-                    [(t.task_id, t.description, t.status, t.source_chunk_id, t.source_doc_id)
-                     for t in new],
-                )
+            data = [
+                (t.task_id, t.description, t.status, t.source_chunk_id, t.source_doc_id)
+                for t in tasks
+            ]
+            cursor.executemany(
+                "INSERT OR IGNORE INTO tasks (task_id, description, status, source_chunk_id, source_doc_id) VALUES (?, ?, ?, ?, ?)",
+                data
+            )
+            conn.commit()
         except sqlite3.Error as e:
             raise StorageError(f"Failed to add tasks: {e}")
+        finally:
+            conn.close()
 
     def get_tasks(self, status: Optional[str] = None, search: Optional[str] = None) -> List[Task]:
         conn = self.get_connection()
@@ -700,8 +658,7 @@ class DB:
         finally:
             conn.close()
 
-    def write_entities_for_doc(self, doc_id: str, mentions,
-                               conn: Optional[sqlite3.Connection] = None) -> int:
+    def write_entities_for_doc(self, doc_id: str, mentions) -> int:
         """(Re)write the entity nodes + chunk edges for one document, idempotently.
 
         ``mentions`` is an iterable of ``(name, category, chunk_hash, context,
@@ -715,8 +672,9 @@ class DB:
         Entity extraction never feeds a chunk hash, so this does not affect the
         determinism/reproducibility of chunking.
         """
-        with self._writer(conn) as db:
-            cur = db.cursor()
+        conn = self.get_connection()
+        try:
+            cur = conn.cursor()
             cur.execute("DELETE FROM entity_edges WHERE source_doc_id = ?", (doc_id,))
             n = 0
             for mention in mentions:
@@ -737,7 +695,10 @@ class DB:
                     (edge_id, eid, chunk_hash, doc_id, context, confidence),
                 )
                 n += 1
+            conn.commit()
             return n
+        finally:
+            conn.close()
 
     def add_entity_edge(self, entity_id: str, chunk_hash: str, source_doc_id: str, context: str, confidence: float = 1.0):
         """Link an entity to a chunk."""
@@ -882,43 +843,3 @@ class DB:
             conn.commit()
         finally:
             conn.close()
-
-
-def _stored_tasks(db: sqlite3.Connection, doc_id: str) -> List[tuple]:
-    """A document's (task_id, description, chunk_id, chunk start, chunk end), in order."""
-    return db.execute(
-        """SELECT t.task_id, t.description, t.source_chunk_id, c.start_offset, c.end_offset
-           FROM tasks t LEFT JOIN chunks c
-             ON c.chunk_id = t.source_chunk_id AND c.doc_id = t.source_doc_id
-           WHERE t.source_doc_id = ?
-           ORDER BY c.end_offset, t.rowid""", (doc_id,)).fetchall()
-
-
-def _pair_tasks(tasks: List[Task], stored: List[tuple]):
-    """Pair one document's tasks one-to-one with its stored ones that have the same words.
-
-    A task pairs with one whose chunk covers its place, or else with one in its own chunk.
-    Going through both in document order pairs as many as possible. Returns the pairs
-    and the tasks left over."""
-    by_words = {}
-    for old in stored:
-        by_words.setdefault(old[1], []).append(old)
-
-    def covers(t, old):
-        _, _, _, start, end = old
-        return None not in (t.place, start, end) and (
-            start <= t.place and t.place + len(t.description) <= end)
-
-    pairs, left = [], sorted(tasks, key=lambda t: -1 if t.place is None else t.place)
-    for same in (covers, lambda t, old: old[2] == t.source_chunk_id):
-        rest = []
-        for t in left:
-            olds = by_words.get(t.description, [])
-            hit = next((old for old in olds if same(t, old)), None)
-            if hit is None:
-                rest.append(t)
-            else:
-                olds.remove(hit)
-                pairs.append((t, hit))
-        left = rest
-    return pairs, left

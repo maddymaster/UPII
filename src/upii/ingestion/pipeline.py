@@ -7,7 +7,8 @@ semantics are defined once:
 - **dedup**   — re-ingesting unchanged bytes is a no-op (same ``content_hash`` present).
 - **edit**    — a changed file keeps its path but gets a new ``content_hash``. Chunks whose
                 text is unchanged keep their id and stored vector; only new or changed
-                chunks are embedded. The prior version at that path is then removed.
+                chunks are embedded. The prior version (chunks + vectors + metadata) is
+                removed before the new one is written.
 - **delete**  — removing a file purges its chunks, vectors and metadata.
 
 Identity is content-addressed throughout: ``doc_id = doc_id_for(content_hash)`` and the
@@ -18,7 +19,7 @@ function of the corpus + config — re-ingesting converges to an identical state
 import hashlib
 from array import array
 from dataclasses import dataclass
-from typing import List, Optional, Set
+from typing import List, Optional
 
 from upii.core.config import config
 from upii.core.types import Document, Chunk
@@ -36,11 +37,36 @@ class IngestResult:
     doc_id: str
     content_hash: str
     n_chunks: int = 0    # chunks written for this document
-    removed_chunks: int = 0  # chunks of the prior version that the edited file dropped
+    removed_chunks: int = 0  # stale chunks purged (prior version of an edited file)
     reused_chunks: int = 0   # unchanged chunks that kept their stored vector
     re_embedded_chunks: int = 0  # new or changed chunks that were embedded
     chunks: Optional[List[Chunk]] = None  # populated when (re)stored, else None
     doc_path: Optional[str] = None  # source path, so batch callers can report per-doc
+
+
+def _purge_prior_versions(doc: Document, db, vector_store, before_delete=None) -> int:
+    """Remove any document previously stored at ``doc.path`` whose content differs.
+
+    Returns the number of stale chunks purged. This is the edit path: same source
+    path, new content hash.
+
+    ``before_delete`` is called at most once, immediately before the first deletion.
+    A batch caller uses it to flush buffered vector writes first: a pending write for
+    a document we are about to delete would otherwise land *after* the delete and
+    resurrect its vectors.
+    """
+    removed = 0
+    for prior in db.get_documents_by_path(doc.path):
+        if prior["content_hash"] == doc.content_hash:
+            continue
+        if before_delete is not None:
+            before_delete()
+            before_delete = None
+        res = db.delete_document(prior["content_hash"])
+        if res:
+            vector_store.delete(res["doc_id"])
+            removed += len(res["chunk_ids"])
+    return removed
 
 
 def _index_stamp(doc_id: str, rows) -> str:
@@ -92,16 +118,16 @@ def _ingest_core(doc, db, vector_store, embedder, chunker, force, flush=None):
     #    equal vector as long as the model is the same: a version whose stamp does not
     #    match its stored vectors and the current model is not reused. ``force`` embeds
     #    everything again.
-    prior = [d for d in db.get_documents_by_path(doc.path)
-             if d["content_hash"] != doc.content_hash]
     chunks = chunker.chunk(doc)
-    if (prior or force) and flush is not None:
-        flush()  # vectors about to be reused or replaced may still be buffered
     known = {}
     if not force:
-        for d in prior:
-            rows = vector_store.embeddings_for_doc(d["doc_id"])
-            if db.get_index_stamp(d["doc_id"]) == _index_stamp(d["doc_id"], rows):
+        prior = [d["doc_id"] for d in db.get_documents_by_path(doc.path)
+                 if d["content_hash"] != doc.content_hash]
+        if prior and flush is not None:
+            flush()  # the prior version's vectors may still be buffered
+        for old_id in prior:
+            rows = vector_store.embeddings_for_doc(old_id)
+            if db.get_index_stamp(old_id) == _index_stamp(old_id, rows):
                 known.update(rows)
     changed = [c for c in chunks if c.chunk_hash not in known]
     for chunk, vector in zip(changed, _embed(embedder, [c.text for c in changed])):
@@ -110,6 +136,10 @@ def _ingest_core(doc, db, vector_store, embedder, chunker, force, flush=None):
         if chunk.embedding is None:
             chunk.embedding = known[chunk.chunk_hash]
     stamp = _index_stamp(doc_id, [(c.chunk_hash, c.embedding) for c in chunks])
+
+    # 3. Edit: drop any prior version of this file before writing the new one, and only now,
+    #    so an embedding that fails leaves the stored version as it was.
+    removed = _purge_prior_versions(doc, db, vector_store, before_delete=flush)
 
     # One convention for every stored document timestamp: naive UTC. Frontmatter
     # dates may carry an offset (e.g. "...Z"), file mtimes are local wall-clock time.
@@ -122,44 +152,33 @@ def _ingest_core(doc, db, vector_store, embedder, chunker, force, flush=None):
         if chunk.timestamp is None and doc_ts is not None:
             chunk.timestamp = doc_ts
 
-    # 3. Entities per chunk for the knowledge graph. Edges are keyed by chunk_hash, so two
-    #    entities in the same chunk co-occur, and each keeps the confidence of the extractor
-    #    rule that produced it.
+    # 4. Store metadata.
+    db.upsert_document(doc, doc_id, index_stamp=stamp)
+    db.add_chunks(chunks)
+
+    # 4b. Extract entities per chunk and write the knowledge-graph nodes + edges.
+    #     Edges are keyed by chunk_hash, so two entities in the same chunk co-occur;
+    #     write_entities_for_doc clears this doc's prior edges first, so it is
+    #     idempotent under re-ingest and deterministic (content-addressed ids). Each
+    #     edge stores the confidence of the extractor rule that produced it.
     mentions = [
         (ent.name, ent.category, ch.chunk_hash, ent.context, ent.confidence)
         for ch in chunks
         for ent in _ENTITY_EXTRACTOR.extract(ch.text)
     ]
+    db.write_entities_for_doc(doc_id, mentions)
 
-    # 4. Replace what is stored: the prior version of an edited file, or this document on a
-    #    *forced* ingest. SQLite is one transaction, and it is locked before anything is
-    #    changed, so another program reading the database stops the ingest here and not at
-    #    the commit. The old vectors go last, and come back if the commit still fails.
-    #    Vectors are deleted by document, never by chunk id, because other documents may
-    #    hold the same chunk, and only where some can exist: a new doc_id has none
-    #    (doc_id is a pure function of content_hash, and step 1 returns early), and a
-    #    needless delete cost ~44% of ingest wall time at 1,200 docs.
-    old_ids: Set[str] = set()
-    taken = []
-    try:
-        with db.transaction(exclusive=bool(prior or force)) as conn:
-            for d in prior:
-                gone = db.delete_document(d["content_hash"], conn=conn)
-                old_ids.update(gone["chunk_ids"] if gone else ())
-            db.upsert_document(doc, doc_id, index_stamp=stamp, conn=conn)
-            db.add_chunks(chunks, replace_doc_id=doc_id, conn=conn)
-            db.write_entities_for_doc(doc_id, mentions, conn=conn)
-            for old in [d["doc_id"] for d in prior] + ([doc_id] if force else []):
-                rows = vector_store.rows_for_doc(old)
-                vector_store.delete(old)
-                taken.append(rows)
-    except BaseException:
-        for rows in taken:
-            vector_store.put_back(rows)
-        raise
-    removed = len(old_ids - {c.chunk_hash for c in chunks})
+    # 5. Only a *forced* re-ingest can reach here with vectors already present for this
+    #    doc_id: doc_id is a pure function of content_hash, and step 1 returns early
+    #    otherwise, so a new or edited document always has a doc_id nobody has indexed.
+    #    Deleting unconditionally cost ~44% of ingest wall time at 1,200 docs and grew
+    #    with index size, because a LanceDB delete rewrites fragments.
+    if force:
+        if flush is not None:
+            flush()  # never let a buffered write land after this delete
+        vector_store.delete(doc_id)
 
-    status = "updated" if prior else "ingested"
+    status = "updated" if removed else "ingested"
     return (
         IngestResult(
             status=status,
