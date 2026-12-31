@@ -4,6 +4,7 @@ Real SQLite and LanceDB in tmp_path, a deterministic hash embedder that records 
 asked to embed, no model. Chunk boundaries and forced ingests are not changed by T-110.
 """
 import hashlib
+import threading
 from unittest.mock import patch
 
 import numpy as np
@@ -288,6 +289,86 @@ def test_an_edit_keeps_a_version_another_writer_stored_meanwhile(store):
     with patch.object(store.db, "upsert_document", refuse_slow), pytest.raises(RuntimeError):
         ingest_document(slow, store.db, store.vec, embedder, RecursiveChunker())
     assert store.chunks() == {path: {c.chunk_hash for c in embedder.other.chunks}}
+
+
+def test_an_edit_never_removes_a_version_stored_after_it_looked(store, monkeypatch):
+    """Another writer stores a newer version while a batch writes out its buffer."""
+    paragraphs = _paragraphs("late", 40)
+    path = store.write("r.md", _text(paragraphs))
+    store.ingest(path)
+    slow = store.load(_edited(store, "r.md", paragraphs))
+    other = store.load(store.write("z.md", "other"))
+    newest = store.write("r.md", _text(paragraphs + ["The newest line."]))
+    add, seen = store.vec.add, []
+
+    def add_then_overtaken(chunks):
+        add(chunks)
+        if not seen:
+            seen.append(None)
+            seen.append(store.ingest(newest))
+
+    upsert = store.db.upsert_document
+
+    def refuse_slow(doc, *args, **kw):
+        if doc is slow:
+            raise RuntimeError("write failed")
+        return upsert(doc, *args, **kw)
+
+    monkeypatch.setattr(store.vec, "add", add_then_overtaken)
+    monkeypatch.setattr(store.db, "upsert_document", refuse_slow)
+    with pytest.raises(RuntimeError):
+        ingest_documents([other, slow], store.db, store.vec, CountingEmbedder(),
+                         RecursiveChunker())
+    assert store.chunks()[path] == {c.chunk_hash for c in seen[1].chunks}
+
+
+def test_one_ingest_keeps_one_loaded_model(store, monkeypatch):
+    """The model is replaced, and the setting changed, while a document is embedded."""
+    from upii.analysis.embeddings import Embedder
+    from upii.core.config import config
+
+    class Loaded:
+        def __init__(self, mark, then=None):
+            self.mark, self.then = mark, then
+
+        def encode(self, texts, **kw):
+            if self.then:
+                self.then()
+            return np.array(Marked(self.mark).embed(texts))
+
+    def swap():
+        config.embedding_model = "model-a"
+        Embedder._instance = Loaded(3.0)
+
+    monkeypatch.setattr(Embedder, "_named", (None, None))
+    monkeypatch.setattr(config, "embedding_model", "model-b")
+    monkeypatch.setattr(Embedder, "_instance", Loaded(4.0, swap))
+    paragraphs = _paragraphs("bound", 40)
+    path = store.write("l.md", _text(paragraphs))
+    store.ingest(path, Embedder())  # made by model-b, and stamped so
+    paragraphs[35] += "One more line."
+    store.write("l.md", _text(paragraphs))
+    result = store.ingest(path, Embedder())
+    assert result.reused_chunks == 0
+    assert {v[0] for v in store.vectors(result.doc_id).values()} <= {3.0, 0.0}
+
+
+def test_concurrent_first_uses_load_one_model(monkeypatch):
+    from upii.analysis import embeddings
+    loads, inside = [], threading.Event()
+
+    def load(name):
+        loads.append(name)
+        inside.wait(0.2)  # time for the second thread to get here, if it could
+        return object()
+
+    monkeypatch.setattr(embeddings, "SentenceTransformer", load)
+    monkeypatch.setattr(embeddings.Embedder, "_instance", None)
+    monkeypatch.setattr(embeddings.Embedder, "_named", (None, None))
+    threads = [threading.Thread(target=embeddings.Embedder.get_instance) for _ in range(2)]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+    assert len(loads) == 1
 
 
 def test_a_setting_changed_while_embedding_never_mixes_models(store, monkeypatch):
