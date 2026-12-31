@@ -1,12 +1,17 @@
-# UPII roadmap
+# UPII additional commercialisation roadmap
 
-This page lists planned work on the open-source UPII engine. It describes intent, not
-committed dates. Items move only when the change is merged and released. For what works
-today, see the [README](../README.md#status).
+This page adds a separate set of planned work to the open-source UPII engine. It is an
+addition to UPII's existing roadmap and milestones, which keep their scope, order and dates.
+The existing roadmap and milestones always take priority. No existing milestone depends on
+the items below.
 
-Priorities:
+The target for building these additional items is **31 January 2027**. This target applies
+only to the additional work on this page. Items move only when the change is merged and
+released. For what works today, see the [README](../README.md#status).
 
-- **P0**: needed before UPII can serve several customers or users from one deployment,
+Priorities (within this additional work only):
+
+- **P0**: needed before UPII can serve several organisations or users from one deployment,
   or read common office documents.
 - **P1**: improves quality, cost visibility or deployment for teams.
 - **P2**: differentiators that build on the items above.
@@ -22,9 +27,9 @@ Priorities:
   tenant, user or permission separation.
 - Token and latency counts per answer.
 
-## Commercialisation track
+## Commercialisation track (additional)
 
-Work that lets teams embed UPII in products that serve many customers or users.
+Work that lets teams embed UPII in products that serve many organisations or users.
 
 | # | Item | Priority | Status in 0.10.1 | Acceptance criteria |
 | --- | --- | --- | --- | --- |
@@ -40,15 +45,21 @@ Work that lets teams embed UPII in products that serve many customers or users.
 
 ## Order
 
-1. C.1 isolation, then C.2 permissions, which depend on it.
-2. C.3 office documents and C.4 changed-part re-indexing, in parallel with C.1.
-3. C.7 on-premises deployment, C.5 corrections and C.6 token-savings reporting.
-4. C.8 confidence and C.9 entity matching.
+This order applies only to the additional commercialisation items on this page.
 
-A readiness check before any multi-customer trial: two tenants with separate users and
-permissions, loaded with PDF, DOCX and XLSX files; every answer cites a source the caller
-may read; no answer or citation crosses tenants or permissions; editing one part of a file
-re-embeds only the changed chunks.
+1. 8–16 January 2027: P0 first. C.1 isolation, C.3 office documents and C.4 changed-part
+   re-indexing start in parallel.
+2. 17–21 January 2027: C.2 permissions, after C.1 isolation.
+3. 21–25 January 2027: P1. C.7 on-premises deployment, C.5 corrections and C.6
+   token-savings reporting.
+4. 26–27 January 2027, and any remaining time before 31 January: P2 last. C.8 confidence
+   and C.9 entity matching are optional within this target.
+5. 28–31 January 2027: readiness check for C.1 to C.4.
+
+Readiness check for shared deployments: two tenants with separate users and permissions,
+loaded with PDF, DOCX and XLSX files; every answer cites a source the caller may read;
+no answer or citation crosses tenants or permissions; editing one part of a file re-embeds
+only the changed chunks. This check applies only to the additional items on this page.
 
 ## Other planned areas
 

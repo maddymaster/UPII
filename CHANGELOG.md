@@ -16,7 +16,8 @@ Versions remain `0.x` until signed installers ship as `v1.0.0`.
 
 ### Docs
 
-- Add docs/ROADMAP.md: planned commercialisation items (multi-tenant and per-user
+- Add docs/ROADMAP.md, an addition to the existing roadmap and milestones, which take
+  priority. It lists commercialisation items targeted for 31 January 2027 (multi-tenant and per-user
   isolation, permission-based access, DOCX/XLSX/PPTX ingestion, changed-part re-indexing,
   approved corrections, token-savings reporting, on-premises deployment, calibrated
   confidence, cross-source entity matching), with priorities and acceptance criteria.
