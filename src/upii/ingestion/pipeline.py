@@ -133,32 +133,32 @@ def _ingest_core(doc, db, vector_store, embedder, chunker, force, flush=None):
         if chunk.timestamp is None and doc_ts is not None:
             chunk.timestamp = doc_ts
 
-    # 4. Store metadata.
-    db.upsert_document(doc, doc_id, index_stamp=stamp)
-    db.add_chunks(chunks, replace_doc_id=doc_id)
-
-    # 4b. Extract entities per chunk and write the knowledge-graph nodes + edges.
-    #     Edges are keyed by chunk_hash, so two entities in the same chunk co-occur;
-    #     write_entities_for_doc clears this doc's prior edges first, so it is
-    #     idempotent under re-ingest and deterministic (content-addressed ids). Each
-    #     edge stores the confidence of the extractor rule that produced it.
+    # 4. Entities per chunk for the knowledge graph. Edges are keyed by chunk_hash, so two
+    #    entities in the same chunk co-occur, and each keeps the confidence of the extractor
+    #    rule that produced it.
     mentions = [
         (ent.name, ent.category, ch.chunk_hash, ent.context, ent.confidence)
         for ch in chunks
         for ent in _ENTITY_EXTRACTOR.extract(ch.text)
     ]
-    db.write_entities_for_doc(doc_id, mentions)
 
-    # 5. Only a *forced* re-ingest can reach here with vectors already present for this
-    #    doc_id: doc_id is a pure function of content_hash, and step 1 returns early
-    #    otherwise, so a new or edited document always has a doc_id nobody has indexed.
-    #    Deleting unconditionally cost ~44% of ingest wall time at 1,200 docs and grew
-    #    with index size, because a LanceDB delete rewrites fragments. It comes last, so
-    #    a failure above leaves the stored vectors searchable.
-    if force:
-        if flush is not None:
-            flush()  # never let a buffered write land after this delete
-        vector_store.delete(doc_id)
+    # 5. Store the document, its chunks and its entity edges in one transaction: all of
+    #    them, or none. Each write replaces what the document had, so it is idempotent.
+    with db.transaction() as conn:
+        db.upsert_document(doc, doc_id, index_stamp=stamp, conn=conn)
+        db.add_chunks(chunks, replace_doc_id=doc_id, conn=conn)
+        db.write_entities_for_doc(doc_id, mentions, conn=conn)
+
+        # Only a *forced* re-ingest can reach here with vectors already present for this
+        # doc_id: doc_id is a pure function of content_hash, and step 1 returns early
+        # otherwise, so a new or edited document always has a doc_id nobody has indexed.
+        # Deleting unconditionally cost ~44% of ingest wall time at 1,200 docs and grew
+        # with index size, because a LanceDB delete rewrites fragments. It is the last step
+        # before the commit, so any failure up to here leaves both stores as they were.
+        if force:
+            if flush is not None:
+                flush()  # never let a buffered write land after this delete
+            vector_store.delete(doc_id)
 
     status = "updated" if prior else "ingested"
     return (

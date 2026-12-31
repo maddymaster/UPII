@@ -35,6 +35,8 @@ Versions remain `0.x` until signed installers ship as `v1.0.0`.
 - An embedding model that returns fewer vectors than chunks now stops the ingest of that file
   instead of storing it incomplete.
 - `--force` removes chunk rows left over from an earlier chunking of the same file.
+- A `--force` ingest that fails while it writes the metadata, chunks or entities changes nothing.
+  Tasks found in the file keep their id and status and are not listed twice.
 - A chunk overlap that is negative or not smaller than the chunk size is refused.
 
 ### Changed

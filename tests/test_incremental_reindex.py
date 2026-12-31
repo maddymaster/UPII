@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 import pytest
 
-from upii.core.types import Document
+from upii.core.types import Chunk, Document, Task
 from upii.ingestion.chunker import RecursiveChunker
 from upii.ingestion.loader import LocalLoader
 from upii.ingestion.pipeline import (_index_stamp, ingest_document, ingest_documents,
@@ -59,6 +59,13 @@ class Store:
         for doc_id, chunk_id in rows:
             out[paths[doc_id]].add(chunk_id)
         return out
+
+    def edges(self):
+        conn = self.db.get_connection()
+        try:
+            return sorted(conn.execute("SELECT edge_id, chunk_hash, source_doc_id FROM entity_edges"))
+        finally:
+            conn.close()
 
     def vectors(self, doc_id):
         return dict(self.vec.embeddings_for_doc(doc_id))
@@ -214,26 +221,81 @@ def test_a_stamp_belongs_to_one_document_one_model_and_its_vectors(monkeypatch):
     assert stamp not in others + [_index_stamp("d1", rows)]
 
 
-@pytest.mark.parametrize("step", ["upsert_document", "add_chunks", "write_entities_for_doc"])
-def test_failed_force_keeps_vectors_and_never_mixes_models(store, monkeypatch, step):
+@pytest.mark.parametrize("step", ["db.upsert_document", "db.add_chunks",
+                                  "db.write_entities_for_doc", "vec.delete"])
+@pytest.mark.parametrize("chunker", [RecursiveChunker(), RecursiveChunker(500, 100)])
+def test_failed_force_changes_nothing(store, monkeypatch, step, chunker):
+    """Also when the forced ingest would cut the file into other chunks."""
     from upii.core.config import config
-    paragraphs = _paragraphs("stop", 40)
+    paragraphs = [f"Project Omega {p}" for p in _paragraphs("stop", 40)]
     path = store.write("p.md", _text(paragraphs))
-    first = store.ingest(path, Marked(3.0))
+    first = ingest_document(store.load(path), store.db, store.vec, Marked(3.0), chunker)
+    before = store.chunks(), store.vectors(first.doc_id), store.edges()
+    assert before[2]
     monkeypatch.setattr(config, "embedding_model", "model-b")
 
     def fail(*args, **kw):
         raise RuntimeError("write failed")
 
     with monkeypatch.context() as m:
-        m.setattr(store.db, step, fail)
+        owner, name = step.split(".")
+        m.setattr(getattr(store, owner), name, fail)
         with pytest.raises(RuntimeError):
             store.ingest(path, Marked(4.0), force=True)
-    store.chunks()  # both stores still hold the same rows
-    assert len(store.vectors(first.doc_id)) == first.n_chunks
+    assert (store.chunks(), store.vectors(first.doc_id), store.edges()) == before
     result = store.ingest(_edited(store, "p.md", paragraphs), Marked(4.0))
     assert result.reused_chunks == 0
     assert {v[0] for v in store.vectors(result.doc_id).values()} <= {4.0, 0.0}
+
+
+def test_force_keeps_tasks_when_the_chunks_change(store):
+    from upii.analysis.nlp import TaskExtractor
+    paragraphs = _paragraphs("task", 40)
+    paragraphs[8] = "TODO: check logs"   # the same words in two places
+    paragraphs[30] = "TODO: check logs"
+    path = store.write("t.md", _text(paragraphs))
+    first = ingest_document(store.load(path), store.db, store.vec, CountingEmbedder(),
+                            RecursiveChunker(700, 0))
+    store.db.add_tasks(TaskExtractor().extract(first.chunks))
+    old = store.db.get_tasks()
+    assert len(old) == 2
+    late = next(t for t in old if t.source_chunk_id == max(
+        (c for c in first.chunks if "TODO" in c.text), key=lambda c: c.start_char).chunk_hash)
+    store.db.update_task_status(late.task_id, "done")
+
+    result = ingest_document(store.load(path), store.db, store.vec, CountingEmbedder(),
+                             RecursiveChunker(1000, 0), force=True)
+    store.db.add_tasks(TaskExtractor().extract(result.chunks))
+    tasks = {t.task_id: t for t in store.db.get_tasks()}
+    assert set(tasks) == {t.task_id for t in old}  # none lost, none repeated
+    assert tasks[late.task_id].status == "done"
+    where = {c.chunk_hash: c for c in result.chunks}
+    text = store.load(path).content
+    assert where[tasks[late.task_id].source_chunk_id].end_char > text.rindex("TODO")
+    for t in tasks.values():
+        assert t.description in where[t.source_chunk_id].text
+    conn = store.db.get_connection()
+    try:
+        assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+    finally:
+        conn.close()
+
+
+def test_task_moves_to_the_chunk_that_holds_it_not_the_largest_overlap(store):
+    text = "x" * 640 + "\nTODO: check logs\n" + "y" * 600
+
+    def cut(*ends):
+        starts = (0,) + ends[:-1]
+        return [Chunk(doc_hash="d", chunk_hash=f"{a}-{b}", text=text[a:b], start_char=a,
+                      end_char=b, index=i) for i, (a, b) in enumerate(zip(starts, ends))]
+
+    doc = Document(path="d.md", content=text, content_hash="h", created_at=None, doc_id="d")
+    store.db.upsert_document(doc, "d")
+    store.db.add_chunks(cut(700, len(text)))
+    store.db.add_tasks([Task(task_id="t", description="check logs", source_chunk_id="0-700",
+                             source_doc_id="d")])
+    store.db.add_chunks(cut(600, len(text)), replace_doc_id="d")
+    assert store.db.get_tasks()[0].source_chunk_id == f"600-{len(text)}"
 
 
 @pytest.mark.parametrize("answer", [lambda v: v[:-1], lambda v: v + v[:1],
