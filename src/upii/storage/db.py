@@ -60,7 +60,7 @@ CHUNKS_V1_STEPS = [
 
 _MAX_VARS = 500  # ids per IN (...) query, well under SQLite's variable limit
 
-# Metadata key for the stamp of the embedding model that made a document's vectors.
+# Metadata key for the stamp of a document's vectors and the model that made them.
 _INDEX_STAMP = "index_stamp"
 
 
@@ -373,6 +373,8 @@ class DB:
                                (doc_id,)).fetchone()
             metadata = json.loads(row[0]) if row and row[0] else None
             return metadata.get(_INDEX_STAMP) if isinstance(metadata, dict) else None
+        except ValueError:
+            return None  # unreadable metadata counts as no stamp
         finally:
             conn.close()
 

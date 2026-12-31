@@ -13,7 +13,8 @@ import pytest
 from upii.core.types import Document
 from upii.ingestion.chunker import RecursiveChunker
 from upii.ingestion.loader import LocalLoader
-from upii.ingestion.pipeline import ingest_document, ingest_documents, remove_document
+from upii.ingestion.pipeline import (_index_stamp, ingest_document, ingest_documents,
+                                     remove_document)
 from upii.storage.db import DB
 from upii.storage.vector import LocalVectorStore
 
@@ -60,7 +61,7 @@ class Store:
         return out
 
     def vectors(self, doc_id):
-        return self.vec.embeddings_for_doc(doc_id)
+        return dict(self.vec.embeddings_for_doc(doc_id))
 
 
 @pytest.fixture
@@ -176,15 +177,68 @@ def test_stored_version_without_a_valid_stamp_is_not_reused(store):
     assert store.db.get_index_stamp(doc_id) not in (None, "abc")
     store.ingest(path, force=True)
     assert store.db.get_index_stamp(doc_id) not in (None, "abc")
-    conn = store.db.get_connection()
-    conn.execute("UPDATE documents SET metadata = '{\"index_stamp\": \"abc\"}'")
-    conn.commit()
-    conn.close()
-    assert store.ingest(_edited(store, "o.md", paragraphs)).reused_chunks == 0
+    for metadata in ('{"index_stamp": "abc"}', '["index_stamp"]', "{", None):
+        conn = store.db.get_connection()
+        conn.execute("UPDATE documents SET metadata = ?", (metadata,))
+        conn.commit()
+        conn.close()
+        assert store.ingest(_edited(store, "o.md", paragraphs)).reused_chunks == 0
+    assert store.ingest(_edited(store, "o.md", paragraphs)).reused_chunks > 0
+
+
+def test_vectors_replaced_by_another_writer_are_not_reused(store):
+    """An older release re-embeds a file with another model and leaves the stamp alone."""
+    paragraphs = _paragraphs("swap", 40)
+    path = store.write("w.md", _text(paragraphs))
+    first = store.ingest(path, Marked(3.0))
+    stamp = store.db.get_index_stamp(first.doc_id)
+    for chunk in first.chunks:
+        chunk.embedding = [4.0, 1.0]
+    store.vec.delete(first.doc_id)
+    store.vec.add(first.chunks)
+    assert store.db.get_index_stamp(first.doc_id) == stamp
+    result = store.ingest(_edited(store, "w.md", paragraphs), Marked(3.0))
+    assert result.reused_chunks == 0
+    assert {v[0] for v in store.vectors(result.doc_id).values()} <= {3.0, 0.0}
+
+
+def test_a_stamp_belongs_to_one_document_one_model_and_its_vectors(monkeypatch):
+    from upii.core.config import config
+    rows = [("c1", [0.1, 0.2]), ("c2", [0.3, 0.4])]
+    stamp = _index_stamp("d1", rows)
+    assert _index_stamp("d1", rows[::-1]) == stamp  # row order does not matter
+    others = [_index_stamp("d2", rows), _index_stamp("d1", rows[:1]),
+              _index_stamp("d1", rows + rows[:1]),
+              _index_stamp("d1", [("c1", [0.1, 0.2]), ("c2", [0.3, 0.5])])]
+    monkeypatch.setattr(config, "embedding_model", "another-model")
+    assert stamp not in others + [_index_stamp("d1", rows)]
+
+
+@pytest.mark.parametrize("step", ["upsert_document", "add_chunks", "write_entities_for_doc"])
+def test_failed_force_keeps_vectors_and_never_mixes_models(store, monkeypatch, step):
+    from upii.core.config import config
+    paragraphs = _paragraphs("stop", 40)
+    path = store.write("p.md", _text(paragraphs))
+    first = store.ingest(path, Marked(3.0))
+    monkeypatch.setattr(config, "embedding_model", "model-b")
+
+    def fail(*args, **kw):
+        raise RuntimeError("write failed")
+
+    with monkeypatch.context() as m:
+        m.setattr(store.db, step, fail)
+        with pytest.raises(RuntimeError):
+            store.ingest(path, Marked(4.0), force=True)
+    store.chunks()  # both stores still hold the same rows
+    assert len(store.vectors(first.doc_id)) == first.n_chunks
+    result = store.ingest(_edited(store, "p.md", paragraphs), Marked(4.0))
+    assert result.reused_chunks == 0
+    assert {v[0] for v in store.vectors(result.doc_id).values()} <= {4.0, 0.0}
 
 
 @pytest.mark.parametrize("answer", [lambda v: v[:-1], lambda v: v + v[:1],
-                                    lambda v: v[:-1] + [None], lambda v: []])
+                                    lambda v: v[:-1] + [None], lambda v: v[:-1] + [[]],
+                                    lambda v: []])
 def test_incomplete_embeddings_are_refused(store, answer):
     class Short(CountingEmbedder):
         def embed(self, texts, batch_size=32):

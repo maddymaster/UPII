@@ -19,8 +19,8 @@ Versions remain `0.x` until signed installers ship as `v1.0.0`.
 - **Changed files are re-indexed in part.** When a file is edited, chunks whose text did not
   change keep their id and stored vector, and only new or changed chunks are embedded.
   `IngestResult` reports `reused_chunks` and `re_embedded_chunks`. Vectors are reused only if
-  the stored version was made with the same `embedding_model` setting; otherwise, and with
-  `--force`, the whole file is embedded again. If a model is replaced under the same name, run
+  they are exactly the ones stored with the file under the same `embedding_model` setting;
+  otherwise, and with `--force`, the whole file is embedded again. If a model is replaced under the same name, run
   `upii ingest --force`.
 - **Chunk boundaries move less when text is inserted or removed.** Documents of at least twice
   the chunk size (2,000 characters by default) are first split into sections at line starts
