@@ -41,9 +41,11 @@ Versions remain `0.x` until signed installers ship as `v1.0.0`.
   `.docm`, `.xlsm`, `.pptm`, `.xlsb`) now gets a per-file message on the console naming
   the problem instead of being skipped silently. The rest of the folder still ingests.
   `LocalLoader.errors` lists these files. Office lock files (`~$name.docx`) are skipped.
-- A damaged `.xlsx` whose workbook names a worksheet that is missing from the file is
-  rejected with a per-file message naming that worksheet, instead of being ingested
-  without it. None of its sheets are indexed.
+- A damaged `.xlsx` or `.pptx` is rejected with a per-file message naming the sheet or
+  slide, instead of being ingested with data lost or cited under the wrong name. Every
+  link from the workbook to a sheet, from the presentation to a slide and from a slide
+  to its speaker notes must lead to a part that exists in the file, is of the right
+  kind and is not linked twice. Nothing from a rejected file is indexed.
 - A `location_tags` key in a Markdown or text file's front matter no longer changes how
   the file is chunked; only Office extraction turns on the location header.
 

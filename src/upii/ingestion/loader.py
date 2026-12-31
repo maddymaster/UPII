@@ -444,58 +444,136 @@ def _local(tag: str) -> str:
     return tag.rsplit("}", 1)[-1]
 
 
-def _check_xlsx_parts(path: str) -> int:
-    """Check that every worksheet the workbook declares is present in the file.
+# Kinds of part a link may lead to: the relationship type's last segment, the content
+# type listed for the part in [Content_Types].xml, and the part's top XML element.
+_PART_KINDS = {
+    "worksheet": ("application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml",
+                  "worksheet"),
+    "chartsheet": ("application/vnd.openxmlformats-officedocument.spreadsheetml.chartsheet+xml",
+                   "chartsheet"),
+    "slide": ("application/vnd.openxmlformats-officedocument.presentationml.slide+xml", "sld"),
+    "notesSlide": ("application/vnd.openxmlformats-officedocument.presentationml.notesSlide+xml",
+                   "notes"),
+}
+_KIND_NAMES = {"worksheet": "worksheet", "chartsheet": "chartsheet", "slide": "slide",
+               "notesSlide": "notes page"}
 
-    openpyxl skips a declared sheet whose part is missing without any warning, so a
-    damaged workbook would be indexed without that sheet and the surviving sheets
-    would hide the loss. Raises IngestionError naming the first missing sheet and
-    returns the number of sheets declared.
+
+def _check_links(path: str, ext: str) -> int:
+    """Check every link the extractor follows before the parser opens the file.
+
+    For .xlsx that is the workbook's link to each sheet; for .pptx the presentation's
+    link to each slide and each slide's link to its speaker notes. Every link must
+    resolve, be of the right kind, point inside the file to a part that exists, is
+    listed with the right content type and holds the right XML, and no part may be
+    linked twice. openpyxl and python-pptx skip, repeat or empty such parts without
+    a warning, so a damaged file would be indexed with data lost or cited under the
+    wrong name. Raises IngestionError naming the sheet or slide; nothing from the
+    file is indexed. Returns the number of sheets or slides declared.
     """
     import posixpath
     import zipfile
     from xml.etree import ElementTree
 
-    def rels_of(archive, part):
-        folder, name = posixpath.split(part)
-        rels_part = posixpath.join(folder, "_rels", name + ".rels")
-        targets = {}
-        if rels_part in archive.namelist():
-            for rel in ElementTree.fromstring(archive.read(rels_part)):
-                if _local(rel.tag) == "Relationship":
-                    target = rel.get("Target", "")
-                    if target.startswith("/"):
-                        target = target[1:]
-                    else:
-                        target = posixpath.normpath(posixpath.join(folder, target))
-                    targets[rel.get("Id")] = (rel.get("Type", ""), target)
-        return targets
+    app = "Excel" if ext == ".xlsx" else "PowerPoint"
+
+    def damaged(problem):
+        return IngestionError(f"damaged {ext}: {problem}; open it in {app} and save it again")
 
     with zipfile.ZipFile(path) as archive:
         names = set(archive.namelist())
-        workbook_part = next((target for kind, target in rels_of(archive, "").values()
-                              if kind.endswith("/officeDocument")), "xl/workbook.xml")
-        if workbook_part not in names:
-            raise IngestionError(
-                f"damaged .xlsx: the workbook part ({workbook_part}) is missing from the "
-                f"file; open it in Excel and save it again")
-        links = rels_of(archive, workbook_part)
-        declared = [element
-                    for group in ElementTree.fromstring(archive.read(workbook_part))
-                    if _local(group.tag) == "sheets"
-                    for element in group if _local(element.tag) == "sheet"]
-        for element in declared:
-            title = _sheet_title(element.get("name", ""))
-            link = next((value for key, value in element.attrib.items() if _local(key) == "id"), None)
+
+        def rels_of(part):
+            folder, name = posixpath.split(part)
+            rels_part = posixpath.join(folder, "_rels", name + ".rels")
+            links = {}
+            if rels_part in names:
+                for rel in ElementTree.fromstring(archive.read(rels_part)):
+                    if _local(rel.tag) != "Relationship":
+                        continue
+                    target = rel.get("Target", "")
+                    if rel.get("TargetMode") == "External":
+                        target = None
+                    elif target.startswith("/"):
+                        target = target[1:]
+                    else:
+                        target = posixpath.normpath(posixpath.join(folder, target))
+                    links[rel.get("Id")] = (rel.get("Type", "").rsplit("/", 1)[-1], target)
+            return links
+
+        defaults, overrides = {}, {}
+        if "[Content_Types].xml" in names:
+            for entry in ElementTree.fromstring(archive.read("[Content_Types].xml")):
+                if _local(entry.tag) == "Default":
+                    defaults[entry.get("Extension", "").lower()] = entry.get("ContentType")
+                elif _local(entry.tag) == "Override":
+                    overrides[entry.get("PartName", "").lstrip("/")] = entry.get("ContentType")
+
+        def root_of(part):
+            try:
+                with archive.open(part) as source:
+                    for _, element in ElementTree.iterparse(source, events=("start",)):
+                        return _local(element.tag)
+            except ElementTree.ParseError:
+                return None
+            return None
+
+        used = {}
+
+        def follow(label, link, links, kinds):
+            """Check one link from `label` and return the part it leads to."""
             if link not in links:
-                raise IngestionError(
-                    f"damaged .xlsx: the part for worksheet '{title}' is missing (the "
-                    f"workbook has no link {link!r}); open it in Excel and save it again")
-            target = links[link][1]
+                raise damaged(f"the part for {label} is missing (no link {link!r})")
+            kind, target = links[link]
+            if kind not in kinds:
+                raise damaged(f"{label} has a link of the wrong kind ({kind or 'none'})")
+            if target is None:
+                raise damaged(f"{label} points outside the file")
             if target not in names:
-                raise IngestionError(
-                    f"damaged .xlsx: worksheet '{title}' ({target}) is missing from the "
-                    f"file; open it in Excel and save it again")
+                raise damaged(f"{label} ({target}) is missing from the file")
+            content_type, root = _PART_KINDS[kind]
+            listed = overrides.get(target) or defaults.get(target.rsplit(".", 1)[-1].lower())
+            if listed != content_type or root_of(target) != root:
+                raise damaged(f"{label} points to {target}, which is not a {_KIND_NAMES[kind]}")
+            if target in used:
+                raise damaged(f"{used[target]} and {label} both point to {target}")
+            used[target] = label
+            return target
+
+        root_part = next((target for kind, target in rels_of("").values()
+                          if kind == "officeDocument" and target), None)
+        main = "workbook" if ext == ".xlsx" else "presentation"
+        if root_part is None:
+            raise IngestionError(
+                f"could not read {ext} file (it is a zip file with no {main} in it)")
+        if root_part not in names:
+            raise damaged(f"the {main} part ({root_part}) is missing from the file")
+        links = rels_of(root_part)
+        group, item = ("sheets", "sheet") if ext == ".xlsx" else ("sldIdLst", "sldId")
+        declared = [element
+                    for parent in ElementTree.fromstring(archive.read(root_part))
+                    if _local(parent.tag) == group
+                    for element in parent if _local(element.tag) == item]
+        seen_ids = set()
+        for number, element in enumerate(declared, start=1):
+            if ext == ".xlsx":
+                label = f"worksheet '{_sheet_title(element.get('name', ''))}'"
+                kinds = ("worksheet", "chartsheet")
+            else:
+                label = f"slide {number}"
+                kinds = ("slide",)
+            link = next((value for key, value in element.attrib.items()
+                         if _local(key) == "id" and key.startswith("{")), None)
+            if link in seen_ids:
+                raise damaged(f"{label} reuses the link {link!r} of an earlier {item}")
+            seen_ids.add(link)
+            target = follow(label, link, links, kinds)
+            if ext == ".pptx":
+                notes = [key for key, (kind, _) in rels_of(target).items() if kind == "notesSlide"]
+                if len(notes) > 1:
+                    raise damaged(f"{label} has more than one notes page")
+                for key in notes:
+                    follow(f"the notes page of {label}", key, rels_of(target), ("notesSlide",))
     return len(declared)
 
 
@@ -503,7 +581,7 @@ def _extract_xlsx(path: str):
     import openpyxl
     from openpyxl.utils import get_column_letter
 
-    declared = _check_xlsx_parts(path)
+    declared = _check_links(path, '.xlsx')
 
     # data_only=True returns the value Excel cached for each formula cell, not the
     # formula. A formula that was never calculated (some generators do not cache
@@ -583,6 +661,7 @@ def _pptx_shape_lines(shape) -> list:
 def _extract_pptx(path: str):
     import pptx
 
+    _check_links(path, '.pptx')
     presentation = pptx.Presentation(path)
     lines = []
     count = 0

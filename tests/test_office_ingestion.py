@@ -686,18 +686,36 @@ def test_xlsx_short_dimension_keeps_dates_formulas_merged_and_long_cells(tmp_pat
     sheet = workbook.active
     sheet.title = "Data"
     sheet.append(["Item", "When", "Sum", "Note"])
-    sheet.append(["a", dt.date(2026, 1, 2), 5, "x" * 600])
+    sheet.append(["a", dt.date(2026, 1, 2), "=2+3", "x" * 600])
     sheet.append(["merged", None, None, None])
     sheet.merge_cells("A3:D3")
+    sheet.append(["b", None, "=3+4", None])
     workbook.save(whole)
+
+    def as_excel_saves_it(name, data):
+        if name != "xl/worksheets/sheet1.xml":
+            return data
+        # openpyxl writes formulas with no cached value. Excel saves the value it
+        # last calculated next to the formula: C2 gets 5; C4 stays uncalculated.
+        assert b'<c r="C2"><f>2+3</f><v></v></c>' in data
+        return data.replace(b'<c r="C2"><f>2+3</f><v></v></c>', b'<c r="C2"><f>2+3</f><v>5</v></c>')
+
+    calculated = tmp_path / "calculated.xlsx"
+    _repack(whole, calculated, as_excel_saves_it)
     damaged = tmp_path / "damaged.xlsx"
-    _repack(whole, damaged, lambda name, data: data.replace(b'<dimension ref="A1:D3"/>',
+    _repack(calculated, damaged, lambda name, data: data.replace(b'<dimension ref="A1:D4"/>',
             b'<dimension ref="A1:A1"/>') if name == "xl/worksheets/sheet1.xml" else data)
-    expected, = list(LocalLoader().load(str(whole)))
-    doc, = list(LocalLoader().load(str(damaged)))
+    expected, = list(LocalLoader().load(str(calculated)))
+    loader = LocalLoader()
+    doc, = list(loader.load(str(damaged)))
+    assert loader.errors == []
     assert doc.content == expected.content
-    for text in ("2026-01-02", "Sum: 5", "x" * 300, "Item: merged"):
+    for text in ("2026-01-02", "Sum: 5", "x" * 300, "Item: merged", "Item: b"):
         assert text in doc.content
+    # The cached value, never the formula; an uncalculated formula reads as empty.
+    assert "2+3" not in doc.content and "3+4" not in doc.content
+    assert "Sum: 7" not in doc.content
+    assert "[Sheet Data, row 4] Item: b [Sheet Data, row 4]" in doc.content
 
 
 # -- front matter cannot switch on location headers ------------------------------
@@ -716,3 +734,177 @@ def test_markdown_front_matter_cannot_turn_on_location_headers(tmp_path):
         [(c.text, c.chunk_hash) for c in RecursiveChunker().chunk(plain)]
     starts = list(range(0, len(doc.content), 800))
     assert [c.text for c in chunks] == [doc.content[s:s + 1000] for s in starts]
+
+
+# -- every internal link leads to one existing part of the right kind (H-155) ------
+
+def _two_sheet_book(path):
+    _make_xlsx(path, {"Sheet": [["name"], ["Alice"]], "Other": [["name"], ["Bob"]]})
+
+
+def _three_slide_deck(path):
+    # Slide 1: body and 500 words of notes; slide 2: body and short notes; slide 3:
+    # body and no notes at all, which is valid.
+    _make_pptx(path, [("body one", _words("note", 500)), ("Profit", "draft"), ("no notes here", None)])
+
+
+def _sub(part, old, new):
+    def change(name, data):
+        if name != part:
+            return data
+        assert old in data, (part, old)
+        return data.replace(old, new, 1)
+    return change
+
+
+def _drop(part):
+    return lambda name, data: None if name == part else data
+
+
+def _copy_part(part, source):
+    """Replace the bytes of `part` with those of `source`; read in the test (zip order)."""
+    def change(name, data):
+        return change.source_bytes if name == part else data
+    change.copy_from = source
+    return change
+
+
+def _both(*changes):
+    def change(name, data):
+        for one in changes:
+            if data is None:
+                return None
+            data = one(name, data)
+        return data
+    return change
+
+
+WB_RELS, WB = "xl/_rels/workbook.xml.rels", "xl/workbook.xml"
+PRES_RELS, SLIDE1_RELS, SLIDE2_RELS = (
+    "ppt/_rels/presentation.xml.rels", "ppt/slides/_rels/slide1.xml.rels",
+    "ppt/slides/_rels/slide2.xml.rels")
+
+BROKEN_LINKS = {
+    # H-155 #1: two sheet names point at one part; Alice would be lost, Bob cited twice.
+    "xlsx_two_sheets_one_part": (".xlsx", _sub(WB_RELS, b"worksheets/sheet1.xml", b"worksheets/sheet2.xml"),
+                                 "worksheet 'Sheet' and worksheet 'Other' both point to xl/worksheets/sheet2.xml"),
+    "xlsx_two_sheets_one_part_orphan_gone": (
+        ".xlsx", _both(_sub(WB_RELS, b"worksheets/sheet1.xml", b"worksheets/sheet2.xml"),
+                       _drop("xl/worksheets/sheet1.xml")),
+        "both point to xl/worksheets/sheet2.xml"),
+    "xlsx_two_sheets_one_link": (".xlsx", _sub(WB, b'r:id="rId2"', b'r:id="rId1"'),
+                                 "worksheet 'Other' reuses the link 'rId1'"),
+    # H-155 #2: a sheet link to a part that is not a worksheet, or wrong content.
+    "xlsx_link_to_styles": (".xlsx", _sub(WB_RELS, b"/xl/worksheets/sheet1.xml", b"styles.xml"),
+                            "worksheet 'Sheet' points to xl/styles.xml, which is not a worksheet"),
+    "xlsx_sheet_holds_styles": (".xlsx", _copy_part("xl/worksheets/sheet1.xml", "xl/styles.xml"),
+                                "points to xl/worksheets/sheet1.xml, which is not a worksheet"),
+    "xlsx_sheet_listed_as_other_type": (
+        ".xlsx", _sub("[Content_Types].xml",
+                      b'PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"',
+                      b'PartName="/xl/worksheets/sheet1.xml" ContentType="application/xml"'),
+        "which is not a worksheet"),
+    "xlsx_link_of_wrong_kind": (
+        ".xlsx", _sub(WB_RELS, b'relationships/worksheet" Target="/xl/worksheets/sheet1.xml"',
+                      b'relationships/styles" Target="/xl/worksheets/sheet1.xml"'),
+        "worksheet 'Sheet' has a link of the wrong kind (styles)"),
+    "xlsx_link_outside_the_file": (
+        ".xlsx", _sub(WB_RELS, b'Target="/xl/worksheets/sheet1.xml"',
+                      b'Target="https://example.invalid/sheet1.xml" TargetMode="External"'),
+        "worksheet 'Sheet' points outside the file"),
+    # H-155 #3: the slide still links to notes that are missing.
+    "pptx_notes_missing": (".pptx", _drop("ppt/notesSlides/notesSlide1.xml"),
+                           "the notes page of slide 1 (ppt/notesSlides/notesSlide1.xml) is missing"),
+    "pptx_notes_link_to_layout": (".pptx", _sub(SLIDE1_RELS, b"../notesSlides/notesSlide1.xml",
+                                                b"../slideLayouts/slideLayout1.xml"),
+                                  "the notes page of slide 1 points to ppt/slideLayouts/slideLayout1.xml, "
+                                  "which is not a notes page"),
+    "pptx_notes_hold_a_slide": (".pptx", _copy_part("ppt/notesSlides/notesSlide1.xml", "ppt/slides/slide1.xml"),
+                                "which is not a notes page"),
+    "pptx_two_slides_one_notes_page": (".pptx", _sub(SLIDE2_RELS, b"../notesSlides/notesSlide2.xml",
+                                                     b"../notesSlides/notesSlide1.xml"),
+                                       "the notes page of slide 1 and the notes page of slide 2 both point "
+                                       "to ppt/notesSlides/notesSlide1.xml"),
+    "pptx_slide_with_two_notes_pages": (
+        ".pptx", _sub(SLIDE1_RELS, b"</Relationships>",
+                      b'<Relationship Id="rId99" Type="http://schemas.openxmlformats.org/officeDocument/2006/'
+                      b'relationships/notesSlide" Target="../notesSlides/notesSlide2.xml"/></Relationships>'),
+        "slide 1 has more than one notes page"),
+    # Presentation to slide: missing, wrong kind, used twice.
+    "pptx_slide_missing": (".pptx", _drop("ppt/slides/slide2.xml"),
+                           "slide 2 (ppt/slides/slide2.xml) is missing from the file"),
+    "pptx_slide_link_to_layout": (".pptx", _sub(PRES_RELS, b'Target="slides/slide2.xml"',
+                                                b'Target="slideLayouts/slideLayout1.xml"'),
+                                  "slide 2 points to ppt/slideLayouts/slideLayout1.xml, which is not a slide"),
+    "pptx_two_slides_one_part": (".pptx", _sub(PRES_RELS, b'Target="slides/slide2.xml"', b'Target="slides/slide1.xml"'),
+                                 "slide 1 and slide 2 both point to ppt/slides/slide1.xml"),
+}
+
+
+@pytest.mark.parametrize("case", sorted(BROKEN_LINKS))
+def test_broken_internal_link_rejects_the_whole_file_by_name(tmp_path, case, caplog):
+    ext, change, expected = BROKEN_LINKS[case]
+    whole = tmp_path / f"whole{ext}"
+    (_two_sheet_book if ext == ".xlsx" else _three_slide_deck)(whole)
+    folder = tmp_path / "folder"
+    folder.mkdir()
+    damaged = folder / f"damaged{ext}"
+    if hasattr(change, "copy_from"):
+        import zipfile
+        with zipfile.ZipFile(whole) as archive:
+            change.source_bytes = archive.read(change.copy_from)
+    _repack(whole, damaged, change)
+    shutil.copy(whole, folder / f"good{ext}")
+
+    loader = LocalLoader()
+    with caplog.at_level(logging.WARNING, logger="upii.ingestion.loader"):
+        docs = list(loader.load(str(folder)))
+
+    # The good copy still ingests; nothing at all comes from the damaged file.
+    assert [os.path.basename(d.path) for d in docs] == [f"good{ext}"]
+    (reported, message), = loader.errors
+    assert reported == str(damaged)
+    assert f"damaged {ext}: " in message and expected in message
+    assert any("damaged" + ext in r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING)
+
+
+def test_intact_books_and_decks_pass_the_link_check(tmp_path):
+    import openpyxl
+    from openpyxl.chart import BarChart, Reference
+    book = tmp_path / "book.xlsx"
+    workbook = openpyxl.Workbook()
+    data = workbook.active
+    data.title = "Data"
+    for row in (["kept"], [1], [2]):
+        data.append(row)
+    workbook.create_sheet("Empty")
+    chart = BarChart()  # openpyxl cannot read back a chartsheet without a chart
+    chart.add_data(Reference(data, min_col=1, min_row=1, max_row=3), titles_from_data=True)
+    workbook.create_chartsheet("Chart").add_chart(chart)
+    workbook.save(book)
+    deck = tmp_path / "deck.pptx"
+    _three_slide_deck(deck)
+    loader = LocalLoader()
+    docs = {os.path.basename(d.path): d for d in loader.load(str(tmp_path))}
+    assert loader.errors == []
+    # A chartsheet has no cells to cite, so it is not listed; it must not be an error.
+    assert docs["book.xlsx"].metadata["sheets"] == ["Data", "Empty"]
+    assert "note0499 [Slide 1 notes]" in docs["deck.pptx"].content
+    assert "[Slide 2 notes] draft" in docs["deck.pptx"].content
+    assert "[Slide 3] no notes here" in docs["deck.pptx"].content
+    assert "Slide 3 notes" not in docs["deck.pptx"].content
+
+
+def test_sheet_count_check_catches_a_missing_sheet_on_its_own(tmp_path, monkeypatch):
+    # The link check runs first and normally reports this file. With it switched
+    # off, the second guard (sheets loaded == sheets declared) must still refuse it.
+    import upii.ingestion.loader as loader_module
+    monkeypatch.setattr(loader_module, "_check_links", lambda path, ext: 2)
+    whole = tmp_path / "whole.xlsx"
+    _two_sheet_book(whole)
+    damaged = tmp_path / "damaged.xlsx"
+    _repack(whole, damaged, _drop("xl/worksheets/sheet1.xml"))
+    loader = LocalLoader()
+    assert list(loader.load(str(damaged))) == []
+    (_, message), = loader.errors
+    assert "the workbook declares 2 sheets but only 1 could be read" in message
