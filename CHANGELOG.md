@@ -14,6 +14,25 @@ Versions remain `0.x` until signed installers ship as `v1.0.0`.
 
 ## [Unreleased]
 
+### Added
+
+- Ingest Word, Excel and PowerPoint files (`.docx`, `.xlsx`, `.pptx`). Install the parsers
+  with `pip install "upii[office]"` (python-docx, openpyxl, python-pptx; all local, no
+  network).
+  - `.docx`: paragraphs, headings (as Markdown headings) and tables, in document order.
+  - `.xlsx`: every sheet, with its name, its header row and each row as `column: value`
+    pairs. Formula cells give the value Excel last calculated, not the formula; a formula
+    that was never calculated reads as empty.
+  - `.pptx`: slide titles, text, tables and speaker notes.
+  - Every spreadsheet row and slide line carries a location tag such as
+    `[Sheet Budget, row 4]` or `[Slide 3 notes]`, so citations name the file and the sheet
+    or slide. Word files are cited by file name (they have no fixed page numbers).
+- A corrupt, truncated or non-Office file with an Office extension, and a legacy or
+  macro-enabled Office file (`.doc`, `.xls`, `.ppt`, `.docm`, `.xlsm`, `.pptm`), now gets
+  a per-file message on the console naming the problem instead of being skipped silently.
+  The rest of the folder still ingests. `LocalLoader.errors` lists these files. Office
+  lock files (`~$name.docx`) are skipped.
+
 ### Changed
 
 - Retrieval fusion (D-1): the relational signal is enabled by default at weight 0.15
