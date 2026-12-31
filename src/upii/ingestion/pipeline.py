@@ -5,9 +5,12 @@ Every place that promotes content into long-term memory (the `ingest` command, t
 semantics are defined once:
 
 - **dedup**   — re-ingesting unchanged bytes is a no-op (same ``content_hash`` present).
-- **edit**    — a changed file keeps its path but gets a new ``content_hash``; the prior
-                version at that path (chunks + vectors + metadata) is removed first.
+- **edit**    — a changed file keeps its path but gets a new ``content_hash``. Chunks whose
+                text is unchanged keep their id and stored vector; only new or changed
+                chunks are embedded. The prior version at that path is then removed.
 - **delete**  — removing a file purges its chunks, vectors and metadata.
+- **copies**  — files with identical bytes share one document. Editing or deleting one of
+                them leaves the document in place for the others.
 
 Identity is content-addressed throughout: ``doc_id = doc_id_for(content_hash)`` and the
 chunk id is a pure function of (chunk text, chunker config). Storage is therefore a pure
@@ -15,7 +18,7 @@ function of the corpus + config — re-ingesting converges to an identical state
 """
 
 from dataclasses import dataclass
-from typing import List, Optional
+from typing import List, Optional, Set
 
 from upii.core.types import Document, Chunk
 from upii.ingestion.identity import doc_id_for
@@ -32,33 +35,29 @@ class IngestResult:
     doc_id: str
     content_hash: str
     n_chunks: int = 0    # chunks written for this document
-    removed_chunks: int = 0  # stale chunks purged (prior version of an edited file)
+    removed_chunks: int = 0  # chunks of the prior version that the edited file dropped
+    reused_chunks: int = 0   # unchanged chunks that kept their stored vector
+    re_embedded_chunks: int = 0  # new or changed chunks that were embedded
     chunks: Optional[List[Chunk]] = None  # populated when (re)stored, else None
     doc_path: Optional[str] = None  # source path, so batch callers can report per-doc
 
 
-def _purge_prior_versions(doc: Document, db, vector_store, before_delete=None) -> int:
-    """Remove any document previously stored at ``doc.path`` whose content differs.
+def _remove_versions(content_hashes, db, vector_store, *, path: Optional[str] = None) -> Set[str]:
+    """Remove stored documents by content hash; returns the chunk ids they held.
 
-    Returns the number of stale chunks purged. This is the edit path: same source
-    path, new content hash.
-
-    ``before_delete`` is called at most once, immediately before the first deletion.
-    A batch caller uses it to flush buffered vector writes first: a pending write for
-    a document we are about to delete would otherwise land *after* the delete and
-    resurrect its vectors.
+    With ``path``, only that path lets go of the document: if another file with the same
+    bytes still uses it, the document stays and is recorded under that file instead.
+    Vectors are deleted by document, never by chunk id, because other documents may hold
+    the same chunk.
     """
-    removed = 0
-    for prior in db.get_documents_by_path(doc.path):
-        if prior["content_hash"] == doc.content_hash:
+    removed: Set[str] = set()
+    for content_hash in content_hashes:
+        if path is not None and db.release_document_path(content_hash, path):
             continue
-        if before_delete is not None:
-            before_delete()
-            before_delete = None
-        res = db.delete_document(prior["content_hash"])
+        res = db.delete_document(content_hash)
         if res:
             vector_store.delete(res["doc_id"])
-            removed += len(res["chunk_ids"])
+            removed.update(res["chunk_ids"])
     return removed
 
 
@@ -70,23 +69,52 @@ def _ingest_core(doc, db, vector_store, embedder, chunker, force, flush=None):
     keeping the dedup / edit / delete semantics defined exactly once, here.
 
     ``flush`` (batch callers only) writes out any buffered vectors; it is invoked
-    before anything is deleted, so a buffered write can never resurrect deleted rows.
+    before a prior version is read or anything is deleted, so its vectors can be reused
+    and a buffered write can never resurrect deleted rows.
     """
     doc_id = doc_id_for(doc.content_hash)
     doc.doc_id = doc_id
 
     # 1. Dedup: identical bytes already stored -> no-op.
-    if not force and db.get_document_by_hash(doc.content_hash) is not None:
+    stored = db.get_document_by_hash(doc.content_hash)
+    new_copy = stored is not None and doc.path not in db.document_paths(stored)
+    prior = [d for d in db.get_documents_by_path(doc.path, copies=new_copy)
+             if d["content_hash"] != doc.content_hash]
+    if stored is not None and not force:
+        # The bytes may be known from another file: this path now uses them too, and no
+        # longer uses whatever it held before.
+        if prior and flush is not None:
+            flush()
+        _remove_versions([d["content_hash"] for d in prior], db, vector_store, path=doc.path)
+        if new_copy:
+            db.add_document_path(doc.content_hash, doc.path)
         return IngestResult(status="skipped", doc_id=doc_id, content_hash=doc.content_hash,
                             doc_path=doc.path), []
 
-    # 2. Edit: drop any prior version of this file before writing the new one.
-    removed = _purge_prior_versions(doc, db, vector_store, before_delete=flush)
-
-    # 3. Chunk + embed.
+    # 2. Chunk, then embed only what the prior version of this file did not hold. A chunk
+    #    id is a hash of the chunk's text and the chunker config, so an equal id means an
+    #    equal vector. ``force`` embeds everything again.
     chunks = chunker.chunk(doc)
-    texts = [c.text for c in chunks]
-    embeddings = embedder.embed(texts) if texts else []
+    if prior and flush is not None:
+        flush()  # the prior version's vectors may still be buffered
+    known = {}
+    if not force:
+        for d in prior:
+            known.update(vector_store.embeddings_for_doc(d["doc_id"]))
+    to_embed = [c for c in chunks if c.chunk_hash not in known]
+    embeddings = embedder.embed([c.text for c in to_embed]) if to_embed else []
+    for chunk, embedding in zip(to_embed, embeddings):
+        chunk.embedding = embedding
+    for chunk in chunks:
+        if chunk.embedding is None:
+            chunk.embedding = known[chunk.chunk_hash]
+
+    # 3. Edit: drop the prior version. This comes after embedding, so a failure there
+    #    leaves the version already stored untouched.
+    old_ids = _remove_versions([d["content_hash"] for d in prior], db, vector_store,
+                               path=doc.path)
+    removed = len(old_ids - {c.chunk_hash for c in chunks})
+
     # One convention for every stored document timestamp: naive UTC. Frontmatter
     # dates may carry an offset (e.g. "...Z"), file mtimes are local wall-clock time.
     if doc.created_at is not None:
@@ -94,13 +122,14 @@ def _ingest_core(doc, db, vector_store, embedder, chunker, force, flush=None):
         if normalised is not None:
             doc.created_at = normalised
     doc_ts = doc.created_at.isoformat() if doc.created_at is not None else None
-    for i, chunk in enumerate(chunks):
-        chunk.embedding = embeddings[i]
+    for chunk in chunks:
         if chunk.timestamp is None and doc_ts is not None:
             chunk.timestamp = doc_ts
 
     # 4. Store metadata.
     db.upsert_document(doc, doc_id)
+    if stored is not None and stored.path != doc.path:
+        db.add_document_path(doc.content_hash, stored.path)
     db.add_chunks(chunks)
 
     # 4b. Extract entities per chunk and write the knowledge-graph nodes + edges.
@@ -125,7 +154,7 @@ def _ingest_core(doc, db, vector_store, embedder, chunker, force, flush=None):
             flush()  # never let a buffered write land after this delete
         vector_store.delete(doc_id)
 
-    status = "updated" if removed else "ingested"
+    status = "updated" if prior else "ingested"
     return (
         IngestResult(
             status=status,
@@ -133,6 +162,8 @@ def _ingest_core(doc, db, vector_store, embedder, chunker, force, flush=None):
             content_hash=doc.content_hash,
             n_chunks=len(chunks),
             removed_chunks=removed,
+            reused_chunks=len(chunks) - len(to_embed),
+            re_embedded_chunks=len(to_embed),
             chunks=chunks,
             doc_path=doc.path,
         ),
@@ -208,25 +239,17 @@ def remove_document(db, vector_store, *, path: Optional[str] = None, content_has
     """Remove document(s) and their chunks/vectors/metadata.
 
     Provide ``path`` (removes every version stored at that path — the delete-a-file
-    case) or ``content_hash`` (removes one specific version). Returns the number of
-    chunks purged.
+    case) or ``content_hash`` (removes one specific version, whichever files hold it).
+    A document that another file with the same bytes still uses is kept when removing by
+    path. Returns the number of chunks purged.
     """
     if path is None and content_hash is None:
         raise ValueError("remove_document requires path or content_hash")
 
-    hashes: List[str]
     if content_hash is not None:
-        hashes = [content_hash]
-    else:
-        hashes = [d["content_hash"] for d in db.get_documents_by_path(path)]
-
-    removed = 0
-    for h in hashes:
-        res = db.delete_document(h)
-        if res:
-            vector_store.delete(res["doc_id"])
-            removed += len(res["chunk_ids"])
-    return removed
+        return len(_remove_versions([content_hash], db, vector_store))
+    hashes = [d["content_hash"] for d in db.get_documents_by_path(path, copies=True)]
+    return len(_remove_versions(hashes, db, vector_store, path=path))
 
 
 def repair_chunk_links(db, vector_store, *, batch: int = 10_000) -> dict:
