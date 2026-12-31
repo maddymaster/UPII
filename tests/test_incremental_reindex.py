@@ -6,6 +6,7 @@ asked to embed, no model. Chunk boundaries and forced ingests are not changed by
 import hashlib
 from unittest.mock import patch
 
+import numpy as np
 import pytest
 
 from upii.ingestion.chunker import RecursiveChunker
@@ -217,16 +218,14 @@ def test_vectors_replaced_by_another_writer_are_not_reused(store):
     assert {v[0] for v in store.vectors(result.doc_id).values()} <= {3.0, 0.0}
 
 
-def test_a_stamp_belongs_to_one_document_one_model_and_its_vectors(monkeypatch):
-    from upii.core.config import config
+def test_a_stamp_belongs_to_one_document_one_model_and_its_vectors():
     rows = [("c1", [0.1, 0.2]), ("c2", [0.3, 0.4])]
-    stamp = _index_stamp("d1", rows)
-    assert _index_stamp("d1", rows[::-1]) == stamp  # row order does not matter
-    others = [_index_stamp("d2", rows), _index_stamp("d1", rows[:1]),
-              _index_stamp("d1", rows + rows[:1]),
-              _index_stamp("d1", [("c1", [0.1, 0.2]), ("c2", [0.3, 0.5])])]
-    monkeypatch.setattr(config, "embedding_model", "another-model")
-    assert stamp not in others + [_index_stamp("d1", rows)]
+    stamp = _index_stamp("m1", "d1", rows)
+    assert _index_stamp("m1", "d1", rows[::-1]) == stamp  # row order does not matter
+    assert stamp not in [_index_stamp("m2", "d1", rows), _index_stamp("m1", "d2", rows),
+                         _index_stamp("m1", "d1", rows[:1]),
+                         _index_stamp("m1", "d1", rows + rows[:1]),
+                         _index_stamp("m1", "d1", [("c1", [0.1, 0.2]), ("c2", [0.3, 0.5])])]
 
 
 @pytest.mark.parametrize("answer", [lambda v: v[:-1], lambda v: v + v[:1],
@@ -243,26 +242,104 @@ def test_incomplete_embeddings_are_refused(store, answer):
         store.ingest(path, Short())
     assert store.chunks() == {}
     assert store.ingest(path).status == "ingested"  # a retry is not skipped
-    before = store.chunks()
     _edited(store, "s.md", paragraphs)
     with pytest.raises(ValueError):
         store.ingest(path, Short())
-    assert store.chunks() == before
-    assert store.ingest(path).status == "updated"
+    assert store.chunks() == {}
+    result = store.ingest(path)
+    assert store.chunks() == {path: {c.chunk_hash for c in result.chunks}}
 
 
-def test_failed_embedding_keeps_the_stored_version(store):
+def test_failed_embedding_leaves_nothing_half_stored(store):
     class Broken:
         def embed(self, texts, batch_size=32):
             raise RuntimeError("no model")
 
     path = store.write("k.md", _text(_paragraphs("keep", 20)))
     store.ingest(path)
-    before = store.chunks()
     store.write("k.md", _text(_paragraphs("other", 20)))
     with pytest.raises(RuntimeError):
         store.ingest(path, Broken())
-    assert store.chunks() == before
+    assert store.chunks() == {}
+    result = store.ingest(path)  # a retry is not skipped
+    assert store.chunks() == {path: {c.chunk_hash for c in result.chunks}}
+
+
+def test_an_edit_keeps_a_version_another_writer_stored_meanwhile(store):
+    """The prior version goes before embedding starts, never one stored during it."""
+    paragraphs = _paragraphs("race", 40)
+    path = store.write("r.md", _text(paragraphs))
+    store.ingest(path)
+    slow = store.load(_edited(store, "r.md", paragraphs))
+    newest = store.write("r.md", _text(paragraphs + ["The newest line."]))
+
+    class Overtaken(CountingEmbedder):
+        def embed(self, texts, batch_size=32):
+            self.other = store.ingest(newest)
+            return super().embed(texts)
+
+    embedder, upsert = Overtaken(), store.db.upsert_document
+
+    def refuse_slow(doc, *args, **kw):
+        if doc is slow:
+            raise RuntimeError("write failed")
+        return upsert(doc, *args, **kw)
+
+    with patch.object(store.db, "upsert_document", refuse_slow), pytest.raises(RuntimeError):
+        ingest_document(slow, store.db, store.vec, embedder, RecursiveChunker())
+    assert store.chunks() == {path: {c.chunk_hash for c in embedder.other.chunks}}
+
+
+def test_a_setting_changed_while_embedding_never_mixes_models(store, monkeypatch):
+    from upii.core.config import config
+
+    class Switching(Marked):
+        def embed(self, texts, batch_size=32):
+            vectors = super().embed(texts)
+            config.embedding_model = "model-b"
+            return vectors
+
+    monkeypatch.setattr(config, "embedding_model", "model-a")
+    paragraphs = _paragraphs("switch", 40)
+    path = store.write("s.md", _text(paragraphs))
+    store.ingest(path, Marked(3.0))
+    paragraphs[35] += "One more line."
+    store.write("s.md", _text(paragraphs))
+    result = store.ingest(path, Switching(3.0))
+    assert result.reused_chunks == 0
+    assert store.db.get_index_stamp(result.doc_id) is None
+    paragraphs[35] += "Another line."
+    store.write("s.md", _text(paragraphs))
+    result = store.ingest(path, Marked(4.0))
+    assert {v[0] for v in store.vectors(result.doc_id).values()} <= {4.0, 0.0}
+
+
+def test_a_model_still_loaded_after_the_setting_changed_is_named(store, monkeypatch):
+    from upii.analysis.embeddings import Embedder
+    from upii.core.config import config
+
+    class Loaded:
+        def __init__(self, mark):
+            self.mark = mark
+
+        def encode(self, texts, **kw):
+            return np.array(Marked(self.mark).embed(texts))
+
+    monkeypatch.setattr(Embedder, "_named", (None, None))
+    monkeypatch.setattr(config, "embedding_model", "model-a")
+    monkeypatch.setattr(Embedder, "_instance", Loaded(3.0))
+    paragraphs = _paragraphs("loaded", 40)
+    path = store.write("l.md", _text(paragraphs))
+    store.ingest(path, Embedder())
+    monkeypatch.setattr(config, "embedding_model", "model-b")
+    paragraphs[35] += "One more line."
+    store.write("l.md", _text(paragraphs))
+    assert store.ingest(path, Embedder()).reused_chunks > 0  # still model-a on both sides
+    monkeypatch.setattr(Embedder, "_instance", Loaded(4.0))
+    paragraphs[35] += "Another line."
+    store.write("l.md", _text(paragraphs))
+    result = store.ingest(path, Embedder())
+    assert {v[0] for v in store.vectors(result.doc_id).values()} <= {4.0, 0.0}
 
 
 def test_an_interrupted_edit_is_not_taken_for_unchanged(store, monkeypatch):

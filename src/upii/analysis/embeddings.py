@@ -35,6 +35,7 @@ from sentence_transformers import SentenceTransformer  # noqa: E402
 
 class Embedder:
     _instance = None
+    _named = (None, None)  # a loaded model and the setting it was loaded under
 
     @classmethod
     def get_instance(cls):
@@ -46,7 +47,18 @@ class Embedder:
             import logging  # noqa: E402
             logging.getLogger("sentence_transformers").setLevel(logging.WARNING)
             cls._instance = SentenceTransformer(model_name)
+            cls._named = (cls._instance, model_name)
         return cls._instance
+
+    @classmethod
+    def model_name(cls) -> str:
+        """The model that embeds now. A loaded model stays in use when the setting changes."""
+        setting = getattr(config, 'embedding_model', 'all-MiniLM-L6-v2')
+        if cls._instance is None:
+            return setting
+        if cls._named[0] is not cls._instance:
+            cls._named = (cls._instance, setting)
+        return cls._named[1]
 
     def embed(self, texts: List[str], batch_size: int = 32) -> List[List[float]]:
         model = self.get_instance()

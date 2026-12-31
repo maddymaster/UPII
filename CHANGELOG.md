@@ -20,14 +20,13 @@ Versions remain `0.x` until signed installers ship as `v1.0.0`.
   change keep their id and stored vector, and only new or changed chunks are embedded.
   `IngestResult` reports `reused_chunks` and `re_embedded_chunks`. Chunk boundaries are as
   before, so text that is inserted or removed also moves, and re-embeds, the chunks after it.
-  Vectors are reused only if they are exactly the ones stored with the file under the same
-  `embedding_model` setting; otherwise, and with `--force`, the whole file is embedded again.
+  Vectors are reused only if they are exactly the ones stored with the file and were made by
+  the embedding model in use; otherwise, and with `--force`, the whole file is embedded again.
   The first edit after upgrading, or after `--force` with another model, also embeds the whole
   file. If a model is replaced under the same name, run `upii ingest --force`.
 
 ### Fixed
 
-- An edit whose embedding step fails no longer loses the version already stored.
 - An embedding model that returns fewer vectors than chunks now stops the ingest of that file
   instead of storing it incomplete.
 
