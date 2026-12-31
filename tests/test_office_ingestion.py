@@ -591,3 +591,128 @@ def test_vertically_merged_word_cell_is_written_once(tmp_path):
     doc, = list(LocalLoader().load(str(path)))
     assert doc.content.count("vertical") == 1
     assert "vertical | first\n | second\n" in doc.content
+
+
+# -- damaged workbooks (H-150) --------------------------------------------------
+
+def _repack(src, dst, change):
+    """Copy the zip at src to dst; change(name, data) returns new data, or None to drop."""
+    import zipfile
+    with zipfile.ZipFile(src) as source, zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED) as out:
+        for info in source.infolist():
+            data = change(info.filename, source.read(info.filename))
+            if data is not None:
+                out.writestr(info, data)
+
+
+def _sheet_part(path, title):
+    """The worksheet part (e.g. xl/worksheets/sheet2.xml) that holds the sheet `title`."""
+    import openpyxl
+    workbook = openpyxl.load_workbook(path)
+    index = workbook.sheetnames.index(title) + 1
+    workbook.close()
+    return f"xl/worksheets/sheet{index}.xml"
+
+
+@pytest.mark.parametrize("sheets, missing", [
+    ({"Sheet": [["name"], ["Alice"]], "Other": [["other"], ["survivor"]]}, "Sheet"),
+    ({"First": [["k"], ["one"]], "Middle": [["k"], ["Alice"]], "Last": [["k"], ["three"]]},
+     "Middle"),
+])
+def test_xlsx_with_a_missing_worksheet_part_is_rejected_by_name(tmp_path, sheets, missing, caplog):
+    whole = tmp_path / "whole.xlsx"
+    _make_xlsx(whole, sheets)
+    part = _sheet_part(whole, missing)
+    folder = tmp_path / "folder"
+    folder.mkdir()
+    damaged = folder / "damaged.xlsx"
+    _repack(whole, damaged, lambda name, data: None if name == part else data)
+    _make_xlsx(folder / "good.xlsx", {"Good": [["k"], ["kept"]]})
+
+    loader = LocalLoader()
+    with caplog.at_level(logging.WARNING, logger="upii.ingestion.loader"):
+        docs = list(loader.load(str(folder)))
+
+    # The surviving sheets are not indexed on their own: the whole file is rejected.
+    assert [os.path.basename(d.path) for d in docs] == ["good.xlsx"]
+    assert "kept" in docs[0].content
+    (reported, message), = loader.errors
+    assert reported == str(damaged)
+    assert f"worksheet '{missing}' ({part}) is missing" in message
+    assert any("damaged.xlsx" in r.getMessage() and part in r.getMessage()
+               for r in caplog.records if r.levelno >= logging.WARNING)
+
+
+def test_xlsx_whose_sheet_link_points_nowhere_is_rejected(tmp_path):
+    whole = tmp_path / "whole.xlsx"
+    _make_xlsx(whole, {"Sheet": [["name"], ["Alice"]], "Other": [["other"], ["survivor"]]})
+    damaged = tmp_path / "damaged.xlsx"
+    _repack(whole, damaged, lambda name, data: data.replace(b'Id="rId1"', b'Id="rIdGone"')
+            if name == "xl/_rels/workbook.xml.rels" else data)
+    loader = LocalLoader()
+    assert list(loader.load(str(damaged))) == []
+    (_, message), = loader.errors
+    assert "worksheet 'Sheet'" in message and "missing" in message
+
+
+@pytest.mark.parametrize("ref", ["A1:B1", "A1:A3", "A1:A1", "B2:B2"])
+def test_xlsx_wrong_dimension_does_not_drop_rows_or_columns(tmp_path, ref):
+    whole = tmp_path / "whole.xlsx"
+    _make_xlsx(whole, {"Sheet": [["name", "age"], ["Alice", 30], ["Bob", 41]],
+                       "Other": [["other"], ["survivor"]]})
+    damaged = tmp_path / "damaged.xlsx"
+    part = _sheet_part(whole, "Sheet")
+
+    def shrink(name, data):
+        if name != part:
+            return data
+        assert b'<dimension ref="A1:B3"/>' in data
+        return data.replace(b'<dimension ref="A1:B3"/>', f'<dimension ref="{ref}"/>'.encode())
+
+    _repack(whole, damaged, shrink)
+    expected, = list(LocalLoader().load(str(whole)))
+    loader = LocalLoader()
+    doc, = list(loader.load(str(damaged)))
+    assert loader.errors == []
+    assert doc.content == expected.content
+    assert "[Sheet Sheet, row 3] name: Bob | age: 41 [Sheet Sheet, row 3]" in doc.content
+
+
+def test_xlsx_short_dimension_keeps_dates_formulas_merged_and_long_cells(tmp_path):
+    import datetime as dt
+    import openpyxl
+    whole = tmp_path / "whole.xlsx"
+    workbook = openpyxl.Workbook()
+    sheet = workbook.active
+    sheet.title = "Data"
+    sheet.append(["Item", "When", "Sum", "Note"])
+    sheet.append(["a", dt.date(2026, 1, 2), 5, "x" * 600])
+    sheet.append(["merged", None, None, None])
+    sheet.merge_cells("A3:D3")
+    workbook.save(whole)
+    damaged = tmp_path / "damaged.xlsx"
+    _repack(whole, damaged, lambda name, data: data.replace(b'<dimension ref="A1:D3"/>',
+            b'<dimension ref="A1:A1"/>') if name == "xl/worksheets/sheet1.xml" else data)
+    expected, = list(LocalLoader().load(str(whole)))
+    doc, = list(LocalLoader().load(str(damaged)))
+    assert doc.content == expected.content
+    for text in ("2026-01-02", "Sum: 5", "x" * 300, "Item: merged"):
+        assert text in doc.content
+
+
+# -- front matter cannot switch on location headers ------------------------------
+
+def test_markdown_front_matter_cannot_turn_on_location_headers(tmp_path):
+    from upii.core.types import Document
+    body = "[Link] text that only looks like a location tag\n" + "word " * 400 + "\n"
+    flagged = tmp_path / "flagged.md"
+    flagged.write_text("---\nlocation_tags: true\nauthor: someone\n---\n" + body, encoding="utf-8")
+    doc, = list(LocalLoader().load(str(flagged)))
+    assert "location_tags" not in doc.metadata
+    assert doc.metadata["author"] == "someone"
+    plain = Document(path="plain.md", content_hash="h", content=doc.content, created_at=None)
+    chunks = RecursiveChunker().chunk(doc)
+    assert [(c.text, c.chunk_hash) for c in chunks] == \
+        [(c.text, c.chunk_hash) for c in RecursiveChunker().chunk(plain)]
+    starts = list(range(0, len(doc.content), 800))
+    assert [c.text for c in chunks] == [doc.content[s:s + 1000] for s in starts]

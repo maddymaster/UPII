@@ -31,14 +31,21 @@ Versions remain `0.x` until signed installers ship as `v1.0.0`.
     slide line also carries its location tag at both ends, and lines longer than half a
     chunk are split (between cells first), so the text itself names every full chunk's
     location. Other files are chunked exactly as before.
-  - Sheet names are kept exactly, so `A  B` and `A B` stay different. Empty sheets and
-    empty slides add no text. Word files are cited by file name (they have no fixed page
-    numbers); a vertically merged Word table cell is written once.
+  - Sheet names are kept exactly in the stored text, so `A  B` and `A B` stay different.
+    Empty sheets and empty slides add no text. Word files are cited by file name (they
+    have no fixed page numbers); a vertically merged Word table cell is written once.
+  - Every row and column of a sheet is read, even when the sheet's `<dimension>` element
+    gives a smaller range.
 - A corrupt, truncated or non-Office file with an Office extension, a password-protected
   Office file, and a legacy, macro-enabled or binary Office file (`.doc`, `.xls`, `.ppt`,
   `.docm`, `.xlsm`, `.pptm`, `.xlsb`) now gets a per-file message on the console naming
   the problem instead of being skipped silently. The rest of the folder still ingests.
   `LocalLoader.errors` lists these files. Office lock files (`~$name.docx`) are skipped.
+- A damaged `.xlsx` whose workbook names a worksheet that is missing from the file is
+  rejected with a per-file message naming that worksheet, instead of being ingested
+  without it. None of its sheets are indexed.
+- A `location_tags` key in a Markdown or text file's front matter no longer changes how
+  the file is chunked; only Office extraction turns on the location header.
 
 ### Changed
 

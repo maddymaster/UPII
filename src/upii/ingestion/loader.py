@@ -179,6 +179,10 @@ class LocalLoader:
             meta = {}
             if ext in ('.md', '.txt'):
                 meta, content = parse_frontmatter(content)
+                # Only Office extraction may switch on the chunker's location header;
+                # a front matter key of the same name must not change how a text
+                # file is chunked (or its chunk hashes).
+                meta.pop("location_tags", None)
 
             if not content.strip():
                 logger.warning(f"Empty content for {file_path}")
@@ -436,9 +440,70 @@ def _extract_docx(path: str):
     return "\n".join(lines).strip() + "\n", {"tables": tables}
 
 
+def _local(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1]
+
+
+def _check_xlsx_parts(path: str) -> int:
+    """Check that every worksheet the workbook declares is present in the file.
+
+    openpyxl skips a declared sheet whose part is missing without any warning, so a
+    damaged workbook would be indexed without that sheet and the surviving sheets
+    would hide the loss. Raises IngestionError naming the first missing sheet and
+    returns the number of sheets declared.
+    """
+    import posixpath
+    import zipfile
+    from xml.etree import ElementTree
+
+    def rels_of(archive, part):
+        folder, name = posixpath.split(part)
+        rels_part = posixpath.join(folder, "_rels", name + ".rels")
+        targets = {}
+        if rels_part in archive.namelist():
+            for rel in ElementTree.fromstring(archive.read(rels_part)):
+                if _local(rel.tag) == "Relationship":
+                    target = rel.get("Target", "")
+                    if target.startswith("/"):
+                        target = target[1:]
+                    else:
+                        target = posixpath.normpath(posixpath.join(folder, target))
+                    targets[rel.get("Id")] = (rel.get("Type", ""), target)
+        return targets
+
+    with zipfile.ZipFile(path) as archive:
+        names = set(archive.namelist())
+        workbook_part = next((target for kind, target in rels_of(archive, "").values()
+                              if kind.endswith("/officeDocument")), "xl/workbook.xml")
+        if workbook_part not in names:
+            raise IngestionError(
+                f"damaged .xlsx: the workbook part ({workbook_part}) is missing from the "
+                f"file; open it in Excel and save it again")
+        links = rels_of(archive, workbook_part)
+        declared = [element
+                    for group in ElementTree.fromstring(archive.read(workbook_part))
+                    if _local(group.tag) == "sheets"
+                    for element in group if _local(element.tag) == "sheet"]
+        for element in declared:
+            title = _sheet_title(element.get("name", ""))
+            link = next((value for key, value in element.attrib.items() if _local(key) == "id"), None)
+            if link not in links:
+                raise IngestionError(
+                    f"damaged .xlsx: the part for worksheet '{title}' is missing (the "
+                    f"workbook has no link {link!r}); open it in Excel and save it again")
+            target = links[link][1]
+            if target not in names:
+                raise IngestionError(
+                    f"damaged .xlsx: worksheet '{title}' ({target}) is missing from the "
+                    f"file; open it in Excel and save it again")
+    return len(declared)
+
+
 def _extract_xlsx(path: str):
     import openpyxl
     from openpyxl.utils import get_column_letter
+
+    declared = _check_xlsx_parts(path)
 
     # data_only=True returns the value Excel cached for each formula cell, not the
     # formula. A formula that was never calculated (some generators do not cache
@@ -450,8 +515,16 @@ def _extract_xlsx(path: str):
         warnings.simplefilter("ignore", UserWarning)
         workbook = openpyxl.load_workbook(path, read_only=True, data_only=True)
     try:
+        if len(workbook.sheetnames) != declared:
+            raise IngestionError(
+                f"damaged .xlsx: the workbook declares {declared} sheets but only "
+                f"{len(workbook.sheetnames)} could be read; open it in Excel and save it again")
         sheets, lines = [], []
         for sheet in workbook.worksheets:
+            # Read every row and column in the sheet, not only the range its
+            # <dimension> element claims: a stale or wrong dimension would otherwise
+            # cut off rows or columns without any error. Reading starts at A1.
+            sheet.reset_dimensions()
             name = _sheet_title(sheet.title)
             sheets.append(name)
             rows = []
