@@ -15,9 +15,11 @@ chunk id is a pure function of (chunk text, chunker config). Storage is therefor
 function of the corpus + config — re-ingesting converges to an identical state.
 """
 
+import hashlib
 from dataclasses import dataclass
 from typing import List, Optional, Set
 
+from upii.core.config import config
 from upii.core.types import Document, Chunk
 from upii.ingestion.identity import doc_id_for
 from upii.core.timeutil import document_datetime_to_naive_utc
@@ -40,37 +42,24 @@ class IngestResult:
     doc_path: Optional[str] = None  # source path, so batch callers can report per-doc
 
 
-def _same_vector(a, b) -> bool:
-    """True if two embeddings of one text agree up to numeric noise."""
-    if len(a) != len(b):
-        return False
-    distance = sum((x - y) ** 2 for x, y in zip(a, b))
-    return distance <= 1e-4 * sum(x * x for x in b)
+def _index_stamp(doc_id: str) -> str:
+    """Identifies the embedding model a document's vectors were made with.
 
-
-def _embed_changed(chunks, known, embedder) -> int:
-    """Set ``embedding`` on every chunk, taking unchanged ones from ``known`` (chunk id ->
-    stored vector). Returns how many chunks were embedded.
-
-    A chunk id is a hash of the chunk's text and the chunker config, so it does not say
-    which model made the stored vector. One unchanged chunk, the shortest, is therefore
-    embedded along with the changed ones: if its vector no longer matches, the model has
-    changed, and the whole document is embedded again rather than mixing two models.
+    It covers the ``doc_id``, a hash of the file's content, so no file can carry a valid
+    stamp for itself in its own frontmatter.
     """
-    changed = [c for c in chunks if c.chunk_hash not in known]
-    reused = [c for c in chunks if c.chunk_hash in known]
-    probe = min(reused, key=lambda c: len(c.text), default=None)
-    batch = changed + ([probe] if probe is not None else [])
-    vectors = embedder.embed([c.text for c in batch]) if batch else []
-    if probe is not None:
-        if _same_vector(vectors[-1], known[probe.chunk_hash]):
-            for chunk in reused:
-                chunk.embedding = known[chunk.chunk_hash]
-        else:
-            changed, vectors = chunks, embedder.embed([c.text for c in chunks])
-    for chunk, vector in zip(changed, vectors):
-        chunk.embedding = vector
-    return len(changed)
+    model = getattr(config, "embedding_model", "")
+    return hashlib.sha256(f"{doc_id}:{model}".encode("utf-8")).hexdigest()
+
+
+def _embed(embedder, texts) -> list:
+    """Embed ``texts``, refusing an answer that does not hold one vector per text."""
+    if not texts:
+        return []
+    vectors = embedder.embed(texts)
+    if len(vectors) != len(texts) or any(v is None or len(v) == 0 for v in vectors):
+        raise ValueError(f"The embedding model did not return a vector for each of {len(texts)} chunks")
+    return vectors
 
 
 def _ingest_core(doc, db, vector_store, embedder, chunker, force, flush=None):
@@ -92,8 +81,10 @@ def _ingest_core(doc, db, vector_store, embedder, chunker, force, flush=None):
         return IngestResult(status="skipped", doc_id=doc_id, content_hash=doc.content_hash,
                             doc_path=doc.path), []
 
-    # 2. Chunk, then embed only what the prior version of this file did not hold.
-    #    ``force`` embeds everything again.
+    # 2. Chunk, then embed only what the prior version of this file did not hold. A chunk
+    #    id is a hash of the chunk's text and the chunker config, so an equal id means an
+    #    equal vector as long as the model is the same: a version stamped for another
+    #    model, or not stamped, is not reused. ``force`` embeds everything again.
     prior = [d for d in db.get_documents_by_path(doc.path)
              if d["content_hash"] != doc.content_hash]
     chunks = chunker.chunk(doc)
@@ -102,8 +93,14 @@ def _ingest_core(doc, db, vector_store, embedder, chunker, force, flush=None):
     known = {}
     if not force:
         for d in prior:
-            known.update(vector_store.embeddings_for_doc(d["doc_id"]))
-    n_embedded = _embed_changed(chunks, known, embedder)
+            if db.get_index_stamp(d["doc_id"]) == _index_stamp(d["doc_id"]):
+                known.update(vector_store.embeddings_for_doc(d["doc_id"]))
+    changed = [c for c in chunks if c.chunk_hash not in known]
+    for chunk, vector in zip(changed, _embed(embedder, [c.text for c in changed])):
+        chunk.embedding = vector
+    for chunk in chunks:
+        if chunk.embedding is None:
+            chunk.embedding = known[chunk.chunk_hash]
 
     # 3. Edit: drop the prior version. This comes after embedding, so a failure there
     #    leaves the version already stored untouched. Vectors are deleted by document,
@@ -127,11 +124,22 @@ def _ingest_core(doc, db, vector_store, embedder, chunker, force, flush=None):
         if chunk.timestamp is None and doc_ts is not None:
             chunk.timestamp = doc_ts
 
-    # 4. Store metadata.
-    db.upsert_document(doc, doc_id)
+    # 4. Only a *forced* re-ingest can reach here with vectors already present for this
+    #    doc_id: doc_id is a pure function of content_hash, and step 1 returns early
+    #    otherwise, so a new or edited document always has a doc_id nobody has indexed.
+    #    Deleting unconditionally cost ~44% of ingest wall time at 1,200 docs and grew
+    #    with index size, because a LanceDB delete rewrites fragments. It comes before the
+    #    new stamp is stored, so old vectors can never sit under a new model's stamp.
+    if force:
+        if flush is not None:
+            flush()  # never let a buffered write land after this delete
+        vector_store.delete(doc_id)
+
+    # 5. Store metadata.
+    db.upsert_document(doc, doc_id, index_stamp=_index_stamp(doc_id))
     db.add_chunks(chunks, replace_doc_id=doc_id)
 
-    # 4b. Extract entities per chunk and write the knowledge-graph nodes + edges.
+    # 5b. Extract entities per chunk and write the knowledge-graph nodes + edges.
     #     Edges are keyed by chunk_hash, so two entities in the same chunk co-occur;
     #     write_entities_for_doc clears this doc's prior edges first, so it is
     #     idempotent under re-ingest and deterministic (content-addressed ids). Each
@@ -143,16 +151,6 @@ def _ingest_core(doc, db, vector_store, embedder, chunker, force, flush=None):
     ]
     db.write_entities_for_doc(doc_id, mentions)
 
-    # 5. Only a *forced* re-ingest can reach here with vectors already present for this
-    #    doc_id: doc_id is a pure function of content_hash, and step 1 returns early
-    #    otherwise, so a new or edited document always has a doc_id nobody has indexed.
-    #    Deleting unconditionally cost ~44% of ingest wall time at 1,200 docs and grew
-    #    with index size, because a LanceDB delete rewrites fragments.
-    if force:
-        if flush is not None:
-            flush()  # never let a buffered write land after this delete
-        vector_store.delete(doc_id)
-
     status = "updated" if prior else "ingested"
     return (
         IngestResult(
@@ -161,8 +159,8 @@ def _ingest_core(doc, db, vector_store, embedder, chunker, force, flush=None):
             content_hash=doc.content_hash,
             n_chunks=len(chunks),
             removed_chunks=removed,
-            reused_chunks=len(chunks) - n_embedded,
-            re_embedded_chunks=n_embedded,
+            reused_chunks=len(chunks) - len(changed),
+            re_embedded_chunks=len(changed),
             chunks=chunks,
             doc_path=doc.path,
         ),

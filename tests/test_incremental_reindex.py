@@ -100,10 +100,8 @@ def test_editing_one_paragraph_embeds_only_the_affected_chunks(store):
     second = store.ingest(path, embedder)
 
     kept = {c.chunk_hash for c in first.chunks} & {c.chunk_hash for c in second.chunks}
-    # The changed chunks, then one unchanged chunk that checks the model is the same.
     changed = [c.text for c in second.chunks if c.chunk_hash not in kept]
-    assert embedder.texts[:-1] == changed and 1 <= len(changed) <= 8
-    assert embedder.texts[-1] in {c.text for c in first.chunks if c.chunk_hash in kept}
+    assert embedder.texts == changed and 1 <= len(changed) <= 8
     assert any("A storm closed" in t for t in embedder.texts)
 
     after = store.vectors(second.doc_id)
@@ -139,35 +137,71 @@ def test_force_embeds_everything_again(store):
     store.chunks()
 
 
-def test_changed_embedding_model_is_not_mixed_with_the_old_one(store):
-    class OtherModel(CountingEmbedder):
-        def embed(self, texts, batch_size=32):
-            return [[1.0 - x for x in v] for v in super().embed(texts)]
+class Marked(CountingEmbedder):
+    """Vectors that name their model, except short texts, which every model embeds alike."""
+    def __init__(self, mark):
+        super().__init__()
+        self.mark = mark
 
+    def embed(self, texts, batch_size=32):
+        super().embed(texts)
+        return [[self.mark if len(t) >= 500 else 0.0, 1.0] for t in texts]
+
+
+def _edited(store, name, paragraphs):
+    paragraphs[5] += "One more line."
+    return store.write(name, _text(paragraphs))
+
+
+@pytest.mark.parametrize("first_forced", [False, True])
+def test_vectors_of_another_model_are_not_reused(store, monkeypatch, first_forced):
+    from upii.core.config import config
     paragraphs = _paragraphs("model", 40)
     path = store.write("m.md", _text(paragraphs))
-    store.ingest(path)
-    paragraphs[5] += "One more line."
-    store.write("m.md", _text(paragraphs))
-    result = store.ingest(path, OtherModel())
-    assert result.reused_chunks == 0 and result.re_embedded_chunks == result.n_chunks
-    expected = dict(zip([c.chunk_hash for c in result.chunks],
-                        OtherModel().embed([c.text for c in result.chunks])))
-    for chunk_id, vector in store.vectors(result.doc_id).items():
-        assert vector == pytest.approx(expected[chunk_id], abs=1e-6)
+    monkeypatch.setattr(config, "embedding_model", "model-a")
+    store.ingest(path, Marked(3.0))
+    monkeypatch.setattr(config, "embedding_model", "model-b")
+    if first_forced:  # the stored version now belongs to model-b
+        store.ingest(path, Marked(4.0), force=True)
+    result = store.ingest(_edited(store, "m.md", paragraphs), Marked(4.0))
+    assert (result.reused_chunks > 0) == first_forced
+    assert {v[0] for v in store.vectors(result.doc_id).values()} <= {4.0, 0.0}
 
 
-def test_model_check_tolerates_rounding_noise(store):
-    class Noisy(CountingEmbedder):
+def test_stored_version_without_a_valid_stamp_is_not_reused(store):
+    """Written by an earlier release, or with a stamp the file brought itself."""
+    paragraphs = _paragraphs("old", 40)
+    path = store.write("o.md", "---\nindex_stamp: abc\nscore: .nan\n---\n" + _text(paragraphs))
+    doc_id = store.ingest(path).doc_id
+    assert store.db.get_index_stamp(doc_id) not in (None, "abc")
+    store.ingest(path, force=True)
+    assert store.db.get_index_stamp(doc_id) not in (None, "abc")
+    conn = store.db.get_connection()
+    conn.execute("UPDATE documents SET metadata = '{\"index_stamp\": \"abc\"}'")
+    conn.commit()
+    conn.close()
+    assert store.ingest(_edited(store, "o.md", paragraphs)).reused_chunks == 0
+
+
+@pytest.mark.parametrize("answer", [lambda v: v[:-1], lambda v: v + v[:1],
+                                    lambda v: v[:-1] + [None], lambda v: []])
+def test_incomplete_embeddings_are_refused(store, answer):
+    class Short(CountingEmbedder):
         def embed(self, texts, batch_size=32):
-            return [[x + 1e-5 for x in v] for v in super().embed(texts)]
+            return answer(super().embed(texts))
 
-    paragraphs = _paragraphs("noise", 40)
-    path = store.write("n.md", _text(paragraphs))
-    store.ingest(path)
-    paragraphs[5] += "One more line."
-    store.write("n.md", _text(paragraphs))
-    assert store.ingest(path, Noisy()).reused_chunks > 0
+    paragraphs = _paragraphs("short", 30)
+    path = store.write("s.md", _text(paragraphs))
+    with pytest.raises(ValueError):
+        store.ingest(path, Short())
+    assert store.chunks() == {}
+    assert store.ingest(path).status == "ingested"  # a retry is not skipped
+    before = store.chunks()
+    _edited(store, "s.md", paragraphs)
+    with pytest.raises(ValueError):
+        store.ingest(path, Short())
+    assert store.chunks() == before
+    assert store.ingest(path).status == "updated"
 
 
 def test_force_drops_rows_from_an_earlier_chunking(store):
