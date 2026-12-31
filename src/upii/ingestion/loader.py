@@ -6,6 +6,7 @@ from pathlib import Path
 from pypdf import PdfReader
 from upii.core.types import Document, ILoader
 from upii.core.errors import IngestionError
+from upii.core.config import config
 import logging
 
 logger = logging.getLogger(__name__)
@@ -24,6 +25,7 @@ UNSUPPORTED_OFFICE_EXTS = {
     '.docm': 'macro-enabled Word format; save it as .docx',
     '.xlsm': 'macro-enabled Excel format; save it as .xlsx',
     '.pptm': 'macro-enabled PowerPoint format; save it as .pptx',
+    '.xlsb': 'binary Excel workbook format; save it as .xlsx',
 }
 
 _OFFICE_PACKAGES = {'.docx': 'python-docx', '.xlsx': 'openpyxl', '.pptx': 'python-pptx'}
@@ -233,15 +235,18 @@ class LocalLoader:
 # -- Office Open XML extraction ------------------------------------------------
 #
 # Each extractor returns (text, metadata). The text is a pure function of the file's
-# bytes: document order only, no timestamps, no locale-dependent formatting. That keeps
-# chunk boundaries and chunk hashes identical across runs and operating systems.
+# bytes and the chunk size setting: document order only, no timestamps, no
+# locale-dependent formatting. That keeps chunk boundaries and chunk hashes identical
+# across runs and operating systems.
 #
-# The chunker cuts plain character windows, so a chunk can start anywhere in a file.
-# Spreadsheet rows and slide lines therefore carry their own location tag
-# ("[Sheet Budget, row 4]", "[Slide 3]"), so every chunk, and so every citation,
-# names the sheet or slide it came from. Word files have no stable page numbers
-# (pages depend on the renderer), so they are cited by file name; headings are kept
-# as Markdown headings.
+# A chunk can start anywhere in a file, so spreadsheet rows and slide lines carry their
+# own location tag at both ends ("[Sheet Budget, row 4] ... [Sheet Budget, row 4]",
+# "[Slide 3 notes] ... [Slide 3 notes]"; see _tagged_lines). The metadata flag
+# "location_tags" tells the chunker to start each chunk with the locations it covers,
+# so every chunk, and so every citation, names the sheet and row or the slide it came
+# from. The text ends with the last tag, not a newline, so even a one-character last
+# chunk holds located text. Word files have no stable page numbers (pages depend on the renderer), so they
+# are cited by file name; headings are kept as Markdown headings.
 
 def extract_office(path: str, ext: str):
     """Extract text from a .docx, .xlsx or .pptx file.
@@ -264,6 +269,15 @@ def extract_office(path: str, ext: str):
 
     import zipfile
     if not zipfile.is_zipfile(path):
+        kind = _compound_file_kind(path)
+        if kind == "encrypted":
+            raise IngestionError(
+                f"{ext} file is password-protected (encrypted); remove the password in "
+                f"Office, save it again, and ingest the new file")
+        if kind == "compound":
+            raise IngestionError(
+                f"not a valid {ext} file: it is an older Office binary file or a "
+                f"password-protected file; open it in Office and save it as {ext}")
         raise IngestionError(f"not a valid {ext} file (it is not an Office Open XML package)")
     extractor = {'.docx': _extract_docx, '.xlsx': _extract_xlsx, '.pptx': _extract_pptx}[ext]
     try:
@@ -272,6 +286,72 @@ def extract_office(path: str, ext: str):
         raise
     except Exception as e:  # corrupt package, missing parts, wrong content type
         raise IngestionError(f"could not read {ext} file ({type(e).__name__}: {e})")
+
+
+_CFB_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+
+
+def _compound_file_kind(path: str) -> Optional[str]:
+    """What a non-zip file with an Office extension is, if it is an OLE compound file.
+
+    Office saves a password-protected .docx, .xlsx or .pptx as a compound file holding
+    an ``EncryptedPackage`` stream, not as a zip package. Returns ``"encrypted"`` for
+    that, ``"compound"`` for any other compound file (for example a legacy .doc renamed
+    to .docx), and None otherwise. Reads only the header and the first directory sector.
+    """
+    try:
+        with open(path, "rb") as f:
+            header = f.read(512)
+            if len(header) < 512 or not header.startswith(_CFB_MAGIC):
+                return None
+            sector_size = 1 << int.from_bytes(header[30:32], "little")
+            first_dir = int.from_bytes(header[48:52], "little")
+            if sector_size not in (512, 4096) or first_dir >= 0xFFFFFFFA:
+                return "compound"
+            f.seek((first_dir + 1) * sector_size)
+            directory = f.read(sector_size)
+    except OSError:
+        return None
+    return "encrypted" if "EncryptedPackage".encode("utf-16-le") in directory else "compound"
+
+
+# Spreadsheet and slide text is written as location-tagged lines: "[<location>] <text>
+# [<location>]". A line is at most half a chunk long (longer rows, slide lines and notes
+# are split into several lines, each with its own tags), so every full chunk holds at
+# least one complete tag, and any part of a line inside a chunk sits next to that line's
+# own tag. The chunker also reads these tags (see LOCATION_TAGS in chunker.py) and starts
+# each chunk of the document with the locations it covers.
+_MIN_TEXT_PER_LINE = 20
+
+
+def _tagged_lines(tag: str, text: str) -> list:
+    """``text`` as one or more ``"<tag> piece <tag>"`` lines of at most half a chunk.
+
+    Splits between table cells (" | ") first, then at spaces, and cuts a single word
+    longer than a line only as a last resort. Nothing is dropped except the separator
+    at each split point.
+    """
+    budget = max(config.chunk_size // 2 - 2 * len(tag) - 2, _MIN_TEXT_PER_LINE)
+    pieces = []
+    while len(text) > budget:
+        cut, sep = text.rfind(" | ", 0, budget + 1), 3
+        if cut <= 0:
+            cut, sep = text.rfind(" ", 0, budget + 1), 1
+        if cut <= 0:
+            cut, sep = budget, 0
+        pieces.append(text[:cut])
+        text = text[cut + sep:]
+    pieces.append(text)
+    return [f"{tag} {piece} {tag}" for piece in pieces]
+
+
+def _sheet_title(title) -> str:
+    """A worksheet title exactly as saved, so "A  B" and "A B" stay different.
+
+    Control characters (which would break a tagged line) are written as \\xNN escapes.
+    Excel does not allow "[" or "]" in sheet names, so a title cannot end a tag early.
+    """
+    return "".join(c if c >= " " else f"\\x{ord(c):02x}" for c in str(title))
 
 
 def _clean(text) -> str:
@@ -298,15 +378,26 @@ def _format_cell(value) -> str:
     return _clean(value)
 
 
-def _row_cells(row) -> list:
-    """Cell texts of a Word or PowerPoint table row, one entry per merged cell."""
-    cells, seen = [], set()
+def _row_cells(row, above=None) -> list:
+    """Cell texts of a Word or PowerPoint table row, one entry per merged cell.
+
+    A horizontally merged cell is repeated for each grid column it spans; it is written
+    once. ``above`` (a set the caller keeps for the whole table) holds the cells of the
+    rows already written: python-docx returns a vertically merged cell again in each row
+    it spans, and those later rows get an empty entry instead of the text again.
+    """
+    cells, seen = [], []
     for cell in row.cells:
-        key = id(cell._tc)
-        if key in seen:  # a horizontally merged cell is repeated for each grid column
+        tc = cell._tc  # held in the lists below, so element identity stays stable
+        if any(tc is s for s in seen):
             continue
-        seen.add(key)
+        seen.append(tc)
+        if above is not None and tc in above:
+            cells.append("")
+            continue
         cells.append(_clean(cell.text))
+    if above is not None:
+        above.update(seen)
     return cells
 
 
@@ -321,8 +412,9 @@ def _extract_docx(path: str):
         if isinstance(block, Table):
             tables += 1
             lines.append(f"Table {tables}:")
+            above = set()
             for row in block.rows:
-                cells = _row_cells(row)
+                cells = _row_cells(row, above)
                 if any(cells):
                     lines.append(" | ".join(cells))
             lines.append("")
@@ -360,9 +452,9 @@ def _extract_xlsx(path: str):
     try:
         sheets, lines = [], []
         for sheet in workbook.worksheets:
-            name = _clean(sheet.title)
+            name = _sheet_title(sheet.title)
             sheets.append(name)
-            lines.append(f"## Sheet: {name}")
+            rows = []
             header = None
             row_number = 0
             for row in sheet.iter_rows():
@@ -375,7 +467,7 @@ def _extract_xlsx(path: str):
                 tag = f"[Sheet {name}, row {row_number}]"
                 if header is None:
                     header = [t or get_column_letter(i + 1) for i, t in enumerate(texts)]
-                    lines.append(f"{tag} Columns: " + " | ".join(header))
+                    rows.extend(_tagged_lines(tag, "Columns: " + " | ".join(header)))
                     continue
                 pairs = []
                 for i, text in enumerate(texts):
@@ -383,11 +475,14 @@ def _extract_xlsx(path: str):
                         continue
                     label = header[i] if i < len(header) else get_column_letter(i + 1)
                     pairs.append(f"{label}: {text}")
-                lines.append(f"{tag} " + " | ".join(pairs))
-            lines.append("")
+                rows.extend(_tagged_lines(tag, " | ".join(pairs)))
+            if rows:  # an empty sheet has nothing to cite; it is still listed in metadata
+                lines.append(f"## Sheet: {name}")
+                lines.extend(rows)
+                lines.append("")
     finally:
         workbook.close()
-    return "\n".join(lines).strip() + "\n", {"sheets": sheets}
+    return "\n".join(lines).strip(), {"sheets": sheets, "location_tags": True}
 
 
 def _pptx_shape_lines(shape) -> list:
@@ -420,20 +515,31 @@ def _extract_pptx(path: str):
     count = 0
     for number, slide in enumerate(presentation.slides, start=1):
         count = number
+        tag = f"[Slide {number}]"
         title_shape = slide.shapes.title
         title = _clean(title_shape.text) if title_shape is not None and title_shape.has_text_frame else ""
-        lines.append(f"## Slide {number}: {title}" if title else f"## Slide {number}")
+        body = []
         for shape in slide.shapes:
             if title_shape is not None and shape.shape_id == title_shape.shape_id:
                 continue
             for text in _pptx_shape_lines(shape):
-                lines.append(f"[Slide {number}] {text}")
+                body.extend(_tagged_lines(tag, text))
         if slide.has_notes_slide:
             notes_frame = slide.notes_slide.notes_text_frame
             if notes_frame is not None:
                 for paragraph in notes_frame.paragraphs:
                     text = _clean(paragraph.text)
                     if text:
-                        lines.append(f"[Slide {number} notes] {text}")
+                        body.extend(_tagged_lines(f"[Slide {number} notes]", text))
+        heading = f"## Slide {number}: {title}" if title else f"## Slide {number}"
+        if title and (not body or len(heading) > config.chunk_size // 2):
+            # The title is the slide's only text, or too long for a heading line: it
+            # is also written as tagged lines, so it is cited with its slide.
+            heading = f"## Slide {number}"
+            body = _tagged_lines(tag, "Title: " + title) + body
+        if not body:  # an empty slide has nothing to cite
+            continue
+        lines.append(heading)
+        lines.extend(body)
         lines.append("")
-    return "\n".join(lines).strip() + "\n", {"slides": count}
+    return "\n".join(lines).strip(), {"slides": count, "location_tags": True}

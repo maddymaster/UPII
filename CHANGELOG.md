@@ -24,14 +24,21 @@ Versions remain `0.x` until signed installers ship as `v1.0.0`.
     pairs. Formula cells give the value Excel last calculated, not the formula; a formula
     that was never calculated reads as empty.
   - `.pptx`: slide titles, text, tables and speaker notes.
-  - Every spreadsheet row and slide line carries a location tag such as
-    `[Sheet Budget, row 4]` or `[Slide 3 notes]`, so citations name the file and the sheet
-    or slide. Word files are cited by file name (they have no fixed page numbers).
-- A corrupt, truncated or non-Office file with an Office extension, and a legacy or
-  macro-enabled Office file (`.doc`, `.xls`, `.ppt`, `.docm`, `.xlsm`, `.pptm`), now gets
-  a per-file message on the console naming the problem instead of being skipped silently.
-  The rest of the folder still ingests. `LocalLoader.errors` lists these files. Office
-  lock files (`~$name.docx`) are skipped.
+  - Every chunk of a spreadsheet or slide deck starts with a line naming each location
+    its text comes from, such as `[Sheet Budget, rows 2-5]` or `[Slide 3] [Slide 3 notes]`.
+    A chunk retrieved on its own, including a short last chunk or one that ends inside
+    the next row or slide, is cited with the right sheet and row or slide. Each row and
+    slide line also carries its location tag at both ends, and lines longer than half a
+    chunk are split (between cells first), so the text itself names every full chunk's
+    location. Other files are chunked exactly as before.
+  - Sheet names are kept exactly, so `A  B` and `A B` stay different. Empty sheets and
+    empty slides add no text. Word files are cited by file name (they have no fixed page
+    numbers); a vertically merged Word table cell is written once.
+- A corrupt, truncated or non-Office file with an Office extension, a password-protected
+  Office file, and a legacy, macro-enabled or binary Office file (`.doc`, `.xls`, `.ppt`,
+  `.docm`, `.xlsm`, `.pptm`, `.xlsb`) now gets a per-file message on the console naming
+  the problem instead of being skipped silently. The rest of the folder still ingests.
+  `LocalLoader.errors` lists these files. Office lock files (`~$name.docx`) are skipped.
 
 ### Changed
 
