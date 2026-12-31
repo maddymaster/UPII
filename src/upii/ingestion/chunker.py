@@ -12,12 +12,15 @@ class RecursiveChunker:
     """Deterministic chunking that stays stable when a document is edited.
 
     The text is split into sections at line starts chosen from the text around them, and
-    each section is cut into overlapping fixed-size windows. An edit moves the windows of
-    its own section, and at most the sections next to it, instead of every window after
-    it. Text without a usable line start is a single section.
+    each section is cut into overlapping fixed-size windows. A section's first window also
+    overlaps the section before it. An edit moves the windows of its own section, and at
+    most the sections next to it, instead of every window after it. Text without a usable
+    line start is a single section.
     """
     
     def __init__(self, chunk_size: int = config.chunk_size, overlap: int = config.chunk_overlap):
+        if not 0 <= overlap < chunk_size:
+            raise ValueError("overlap must be at least 0 and smaller than chunk_size")
         self.chunk_size = chunk_size
         self.overlap = overlap
         
@@ -66,7 +69,8 @@ class RecursiveChunker:
         windows = [
             (start, min(start + self.chunk_size, end))
             for begin, end in zip(starts, starts[1:] + [len(text)])
-            for start in range(begin, end, self.chunk_size - self.overlap)
+            for start in range(begin - self.overlap if begin else 0, end,
+                               self.chunk_size - self.overlap)
         ]
         for idx, (start, end) in enumerate(windows):
             chunk_text = text[start:end]

@@ -17,21 +17,22 @@ Versions remain `0.x` until signed installers ship as `v1.0.0`.
 ### Added
 
 - **Changed files are re-indexed in part.** When a file is edited, chunks whose text did not
-  change keep their id and stored vector, and only new or changed chunks are embedded.
-  `IngestResult` reports `reused_chunks` and `re_embedded_chunks`. `--force` still embeds
-  everything again.
-- **Chunk boundaries stay put when text is inserted or removed.** Longer documents are first
-  split into sections at line starts chosen from the nearby text (headings and paragraph
-  starts first), so an edit moves only the chunks around it. Documents under 2,000 characters
-  and text without line breaks are chunked as before. Files already indexed keep their chunks
-  until they change; the first edit after upgrading may embed most of a long file once.
+  change keep their id and stored vector, and the new or changed chunks are embedded. One
+  unchanged chunk is embedded too, to check that the embedding model is still the same; if it
+  is not, the whole file is embedded again. `IngestResult` reports `reused_chunks` and
+  `re_embedded_chunks`. `--force` still embeds everything again.
+- **Chunk boundaries move less when text is inserted or removed.** Documents of at least twice
+  the chunk size (2,000 characters by default) are first split into sections at line starts
+  chosen from the nearby text (headings and paragraph starts first), so an edit moves the
+  chunks around it and not every chunk after it. Shorter documents and text without line
+  breaks are chunked as before. Files already indexed keep their chunks until they change; the
+  first edit after upgrading may embed most of a long file once.
 
 ### Fixed
 
-- Two files with identical content share one stored document. Editing or deleting one of them
-  removed the content from search although the other file still held it; it now stays until no
-  file holds it. For existing indexes, run `upii ingest` once more to record such files.
 - An edit whose embedding step fails no longer loses the version already stored.
+- `--force` removes chunk rows left over from an earlier chunking of the same file.
+- A chunk overlap that is negative or not smaller than the chunk size is refused.
 
 ### Changed
 

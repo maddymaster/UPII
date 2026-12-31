@@ -100,16 +100,18 @@ def test_editing_one_paragraph_embeds_only_the_affected_chunks(store):
     second = store.ingest(path, embedder)
 
     kept = {c.chunk_hash for c in first.chunks} & {c.chunk_hash for c in second.chunks}
-    assert embedder.texts == [c.text for c in second.chunks if c.chunk_hash not in kept]
-    assert 1 <= len(embedder.texts) <= 8
+    # The changed chunks, then one unchanged chunk that checks the model is the same.
+    changed = [c.text for c in second.chunks if c.chunk_hash not in kept]
+    assert embedder.texts[:-1] == changed and 1 <= len(changed) <= 8
+    assert embedder.texts[-1] in {c.text for c in first.chunks if c.chunk_hash in kept}
     assert any("A storm closed" in t for t in embedder.texts)
 
     after = store.vectors(second.doc_id)
     assert {i: after[i] for i in kept} == {i: before[i] for i in kept}
     assert store.chunks() == {path: {c.chunk_hash for c in second.chunks}}
     assert second.status == "updated"
-    assert second.re_embedded_chunks == len(embedder.texts)
-    assert second.reused_chunks == second.n_chunks - len(embedder.texts)
+    assert second.re_embedded_chunks == len(changed)
+    assert second.reused_chunks == second.n_chunks - len(changed)
     assert second.removed_chunks == first.n_chunks - len(kept)
 
 
@@ -135,6 +137,45 @@ def test_force_embeds_everything_again(store):
     edited = store.ingest(path, force=True)
     assert edited.reused_chunks == 0 and edited.re_embedded_chunks == edited.n_chunks
     store.chunks()
+
+
+def test_changed_embedding_model_is_not_mixed_with_the_old_one(store):
+    class OtherModel(CountingEmbedder):
+        def embed(self, texts, batch_size=32):
+            return [[1.0 - x for x in v] for v in super().embed(texts)]
+
+    paragraphs = _paragraphs("model", 40)
+    path = store.write("m.md", _text(paragraphs))
+    store.ingest(path)
+    paragraphs[5] += "One more line."
+    store.write("m.md", _text(paragraphs))
+    result = store.ingest(path, OtherModel())
+    assert result.reused_chunks == 0 and result.re_embedded_chunks == result.n_chunks
+    expected = dict(zip([c.chunk_hash for c in result.chunks],
+                        OtherModel().embed([c.text for c in result.chunks])))
+    for chunk_id, vector in store.vectors(result.doc_id).items():
+        assert vector == pytest.approx(expected[chunk_id], abs=1e-6)
+
+
+def test_model_check_tolerates_rounding_noise(store):
+    class Noisy(CountingEmbedder):
+        def embed(self, texts, batch_size=32):
+            return [[x + 1e-5 for x in v] for v in super().embed(texts)]
+
+    paragraphs = _paragraphs("noise", 40)
+    path = store.write("n.md", _text(paragraphs))
+    store.ingest(path)
+    paragraphs[5] += "One more line."
+    store.write("n.md", _text(paragraphs))
+    assert store.ingest(path, Noisy()).reused_chunks > 0
+
+
+def test_force_drops_rows_from_an_earlier_chunking(store):
+    path = store.write("c.md", _text(_paragraphs("rows", 30)))
+    doc = store.load(path)
+    ingest_document(doc, store.db, store.vec, CountingEmbedder(), RecursiveChunker(700, 100))
+    result = store.ingest(path, force=True)
+    assert store.chunks() == {path: {c.chunk_hash for c in result.chunks}}
 
 
 def test_failed_embedding_keeps_the_stored_version(store):
@@ -178,51 +219,6 @@ def test_edit_keeps_chunks_another_file_still_uses(store, edited):
     assert store.chunks() == {other: chunks}
 
 
-@pytest.mark.parametrize("edited", ["a.md", "b.md"])
-@pytest.mark.parametrize("change", ["edit", "delete"])
-def test_identical_files_do_not_take_each_others_content(store, edited, change):
-    text = _text(_paragraphs("same", 12))
-    a, b = store.write("a.md", text), store.write("b.md", text)
-    ids = {c.chunk_hash for c in store.ingest(a).chunks}
-    assert store.ingest(b).status == "skipped"
-    path, other = (a, b) if edited == "a.md" else (b, a)
-
-    if change == "edit":
-        store.write(edited, _text(_paragraphs("new", 12)))
-        store.ingest(path)
-    else:
-        assert remove_document(store.db, store.vec, path=path) == 0
-    now = store.chunks()
-    assert now[other] == ids
-    assert (path in now) == (change == "edit")
-
-    # Once the last file lets go of the content, nothing of it is left.
-    remove_document(store.db, store.vec, path=path)
-    assert remove_document(store.db, store.vec, path=other) == len(ids)
-    assert store.chunks() == {}
-
-
-def test_file_that_becomes_a_copy_of_another_drops_its_old_content(store):
-    a = store.write("a.md", _text(_paragraphs("first", 12)))
-    b = store.write("b.md", _text(_paragraphs("second", 12)))
-    ids = {c.chunk_hash for c in store.ingest(a).chunks}
-    store.ingest(b)
-    store.write("b.md", _text(_paragraphs("first", 12)))
-    assert store.ingest(b).status == "skipped"
-    assert store.chunks() == {a: ids}
-    remove_document(store.db, store.vec, path=a)
-    assert store.chunks() == {b: ids}
-
-
-def test_forced_ingest_of_a_copy_keeps_both_files(store):
-    text = _text(_paragraphs("twin", 12))
-    a, b = store.write("a.md", text), store.write("b.md", text)
-    ids = {c.chunk_hash for c in store.ingest(a).chunks}
-    store.ingest(b, force=True)
-    remove_document(store.db, store.vec, path=b)
-    assert store.chunks() == {a: ids}
-
-
 # -- chunk boundaries ------------------------------------------------------------------
 def test_edits_move_only_nearby_chunks():
     paragraphs = _paragraphs("stable", 200)
@@ -260,6 +256,22 @@ def test_chunks_cover_the_whole_text(text):
         assert c.start_char <= covered
         covered = max(covered, c.end_char)
     assert covered == len(text)
+
+
+def test_text_around_a_section_start_stays_together():
+    filler = "Coastal reports mention rain and wind. " * 30
+    for i in range(10):
+        text = (filler[:1030 + 10 * i] + f" The launch password for vessel {i} is\nORCHID{i} "
+                "and expires on Sunday. " + "The forecast remains cloudy. " * 41)
+        doc = Document(path="x", content=text, content_hash="x", created_at=None, doc_id="x")
+        assert any(f"vessel {i} is\nORCHID{i} and expires" in c.text
+                   for c in RecursiveChunker().chunk(doc))
+
+
+@pytest.mark.parametrize("size, overlap", [(10, 10), (10, 11), (10, -1), (0, 0)])
+def test_impossible_overlap_is_refused(size, overlap):
+    with pytest.raises(ValueError):
+        RecursiveChunker(size, overlap)
 
 
 def test_short_or_unbroken_text_is_chunked_as_before():

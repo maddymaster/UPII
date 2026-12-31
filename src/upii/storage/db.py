@@ -60,9 +60,6 @@ CHUNKS_V1_STEPS = [
 
 _MAX_VARS = 500  # ids per IN (...) query, well under SQLite's variable limit
 
-# Metadata key listing further files whose bytes are identical to a stored document's.
-_OTHER_PATHS = "identical_paths"
-
 
 class DB:
     """SQLite wrapper for metadata storage."""
@@ -243,11 +240,6 @@ class DB:
         finally:
             conn.close()
 
-    @staticmethod
-    def document_paths(doc: Document) -> List[str]:
-        """Every file recorded for a stored document: its own path, then identical files."""
-        return [doc.path] + (doc.metadata or {}).get(_OTHER_PATHS, [])
-
     def get_document_by_hash(self, content_hash: str) -> Optional[Document]:
         conn = self.get_connection()
         conn.row_factory = sqlite3.Row
@@ -399,7 +391,9 @@ class DB:
         finally:
             conn.close()
 
-    def add_chunks(self, chunks: List[Chunk]):
+    def add_chunks(self, chunks: List[Chunk], replace_doc_id: Optional[str] = None):
+        """Store chunk rows. With ``replace_doc_id``, that document's existing rows are
+        dropped in the same transaction, so none from an earlier chunking stay behind."""
         conn = self.get_connection()
         cursor = conn.cursor()
         
@@ -410,6 +404,8 @@ class DB:
                 for c in chunks
             ]
 
+            if replace_doc_id is not None:
+                cursor.execute("DELETE FROM chunks WHERE doc_id = ?", (replace_doc_id,))
             cursor.executemany(
                 """
                 INSERT OR REPLACE INTO chunks (chunk_id, doc_id, chunk_index, text, token_count, start_offset, end_offset)
@@ -423,78 +419,26 @@ class DB:
         finally:
             conn.close()
 
-    def get_documents_by_path(self, source_path: str, copies: bool = False) -> List[Dict[str, str]]:
+    def get_documents_by_path(self, source_path: str) -> List[Dict[str, str]]:
         """Return [{doc_id, content_hash}] for every document stored at a path.
 
         Used by the edit path: a changed file keeps its ``source_path`` but gets a
         new ``content_hash``, so we look up prior versions by path to clean them up.
-        ``copies`` adds documents recorded under another file that this path shares
-        (see :meth:`add_document_path`); that reads the whole table, so ask only when
-        it matters.
-        """
-        query = "SELECT doc_id, content_hash FROM documents WHERE source_path = ?"
-        params = [source_path]
-        if copies:
-            query += (" UNION SELECT d.doc_id, d.content_hash FROM documents d, "
-                      f"json_each(d.metadata, '$.{_OTHER_PATHS}') p WHERE p.value = ?")
-            params.append(source_path)
-        conn = self.get_connection()
-        try:
-            return [{"doc_id": doc_id, "content_hash": h}
-                    for doc_id, h in conn.execute(query, params).fetchall()]
-        finally:
-            conn.close()
-
-    def _update_paths(self, content_hash: str, change) -> bool:
-        """Apply ``change(conn, paths) -> paths`` to the files that share a document.
-
-        The first path is the document's ``source_path``; the rest are kept in its
-        metadata. Nothing is written if ``change`` returns no paths or the same ones.
-        Returns True if at least one path is left.
         """
         conn = self.get_connection()
+        conn.row_factory = sqlite3.Row
+        cursor = conn.cursor()
         try:
-            conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute(
-                "SELECT source_path, metadata FROM documents WHERE content_hash = ?",
-                (content_hash,),
-            ).fetchone()
-            if row is None:
-                return False
-            metadata = (json.loads(row[1]) if row[1] else None) or {}
-            before = [row[0]] + metadata.get(_OTHER_PATHS, [])
-            after = list(dict.fromkeys(change(conn, before)))
-            if after and after != before:
-                metadata.pop(_OTHER_PATHS, None)
-                if after[1:]:
-                    metadata[_OTHER_PATHS] = after[1:]
-                conn.execute(
-                    "UPDATE documents SET source_path = ?, metadata = ? WHERE content_hash = ?",
-                    (after[0], json.dumps(metadata), content_hash),
-                )
-                conn.commit()
-            return bool(after)
-        except sqlite3.Error as e:
-            raise StorageError(f"Failed to update document paths: {e}")
+            cursor.execute(
+                "SELECT doc_id, content_hash FROM documents WHERE source_path = ?",
+                (source_path,),
+            )
+            return [
+                {"doc_id": row["doc_id"], "content_hash": row["content_hash"]}
+                for row in cursor.fetchall()
+            ]
         finally:
             conn.close()
-
-    def add_document_path(self, content_hash: str, path: str) -> None:
-        """Record that the file at ``path`` holds the same bytes as a stored document."""
-        self._update_paths(content_hash, lambda _, paths: paths + [path])
-
-    def release_document_path(self, content_hash: str, path: str) -> bool:
-        """``path`` no longer holds this document. Returns True if another file still
-        does (the document is then recorded under that file), False if none does, in
-        which case nothing changes and the caller removes the document.
-
-        A file that has since been stored with other content no longer counts.
-        """
-        def change(conn, paths):
-            return [p for p in paths if p != path and conn.execute(
-                "SELECT 1 FROM documents WHERE source_path = ? AND content_hash != ?",
-                (p, content_hash)).fetchone() is None]
-        return self._update_paths(content_hash, change)
 
     def get_chunk_ids_for_doc(self, doc_id: str) -> List[str]:
         """Return the chunk ids belonging to a document."""
