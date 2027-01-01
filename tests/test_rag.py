@@ -1,9 +1,8 @@
 import pytest
 from unittest.mock import patch
 from upii.analysis.llm import LocalLLM
+from upii.core.errors import ModelUnavailableError
 from upii.core.types import Chunk
-
-MOCK_MARKER = "simulated AI response"
 
 
 @pytest.fixture(autouse=True)
@@ -66,15 +65,15 @@ def test_answer_no_context(mock_ollama):
 
 
 @patch("upii.analysis.llm.ollama")
-def test_generate_falls_back_to_mock_when_ollama_fails(mock_ollama):
-    """A failing backend degrades to a mock answer rather than raising: the system
-    always responds. It retries once on CPU before giving up."""
+def test_generate_raises_when_ollama_fails(mock_ollama):
+    """A failing backend is an error that says what to do, never a stand-in answer.
+    It retries once on CPU before giving up."""
     mock_ollama.generate.side_effect = Exception("Ollama down")
     llm = LocalLLM()
 
-    answer = llm.generate("Prompt")
+    with pytest.raises(ModelUnavailableError, match="ollama pull"):
+        llm.generate("Prompt")
 
-    assert MOCK_MARKER in answer
     assert llm.is_mock is True
     assert mock_ollama.generate.call_count == 2  # GPU attempt, then CPU-only retry
 
@@ -94,11 +93,25 @@ def test_generate_retries_on_cpu_before_falling_back(mock_ollama):
 
 
 @patch("upii.analysis.llm.ollama")
-def test_mock_mode_when_ollama_unreachable_at_startup(mock_ollama):
-    """No Ollama daemon at construction time => mock mode, and no generate call."""
+def test_generate_raises_when_ollama_unreachable_at_startup(mock_ollama):
+    """No Ollama daemon at construction time => an error, and no generate call."""
     mock_ollama.list.side_effect = Exception("connection refused")
     llm = LocalLLM()
 
     assert llm.is_mock is True
-    assert MOCK_MARKER in llm.generate("Prompt")
+    with pytest.raises(ModelUnavailableError, match="Start Ollama"):
+        llm.generate("Prompt")
     mock_ollama.generate.assert_not_called()
+
+
+@patch("upii.analysis.llm.ollama")
+def test_generate_works_again_once_ollama_is_started(mock_ollama):
+    """A process that stays open (overlay, MCP) recovers without a restart."""
+    mock_ollama.list.side_effect = Exception("connection refused")
+    llm = LocalLLM()
+    mock_ollama.list.side_effect = None
+    mock_ollama.generate.return_value = {'response': 'Real answer'}
+
+    assert llm.generate("Prompt") == 'Real answer'
+    assert llm.is_mock is False
+    assert llm.model_info()["provider"] == "ollama"

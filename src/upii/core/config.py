@@ -83,6 +83,14 @@ class Config:
         env_provider = os.environ.get("UPII_LLM_PROVIDER", "").strip()
         if env_provider:
             cfg.llm_provider = env_provider
+        env_min_sim = os.environ.get("UPII_RAG_MIN_SIMILARITY", "").strip()
+        if env_min_sim:
+            try:
+                val = float(env_min_sim)
+                if 0.0 <= val <= 1.0:
+                    cfg.rag_min_similarity = val
+            except ValueError:
+                pass
         return cfg
 
 config = Config.load()

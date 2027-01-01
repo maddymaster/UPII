@@ -289,6 +289,15 @@ def test_ask_mock_fallback_real_ollama_list_empty_generate_raises(seeded, monkey
     assert "could not be reached" in obj2["answer"]
 
 
+@pytest.mark.parametrize("value", [-0.1, 1.5, float("nan")])
+def test_ask_rejects_a_min_similarity_outside_zero_to_one(seeded, value):
+    with pytest.raises(ValueError, match="between 0.0 and 1.0"):
+        _service().ask("what is alpha?", min_similarity=value)
+    result, _ = _run(_call(build_server(service=_service()), "upii_ask",
+                           {"question": "what is alpha?", "min_similarity": 1.5}))
+    assert result.isError is True
+
+
 # --- F4: disabled MCP diagnostics on stderr (not stdout) -------------------
 _SRC_ROOT = str(pathlib.Path(__file__).resolve().parent.parent / "src")
 

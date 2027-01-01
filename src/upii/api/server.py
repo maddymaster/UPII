@@ -12,7 +12,7 @@ Sovereignty and safety defaults:
 - ``UPII_API_KEY`` set -> every request must carry it in ``X-API-Key``;
 - CORS is off unless ``UPII_ALLOWED_ORIGINS`` lists origins;
 - /ask answers locally by default (``local_only: true``) and returns 503 rather than
-  falling back to a mock or a cloud model; a remote model is reachable only when the
+  falling back to a cloud model or a made-up reply; a remote model is reachable only when the
   client sends ``local_only: false`` AND the server's ``llm_provider`` is ``remote``
   (a GEMINI_API_KEY alone never switches to remote);
 - every request is appended to the existing audit trail (``audit_logs`` in
@@ -96,6 +96,7 @@ class AskRequest(BaseModel):
     no_answer: bool = False
     local_only: bool = True
     debug: bool = False
+    min_similarity: Optional[float] = Field(None, ge=0.0, le=1.0)
 
 
 # -- response bodies ----------------------------------------------------------
@@ -282,12 +283,33 @@ class Usage(_Response):
     estimated: bool
 
 
+class SentenceVerificationModel(_Response):
+    text: str
+    cited: List[int]
+    supported: bool
+    overlap: float
+    quoted_spans_ok: bool
+    reason: str
+
+
+class VerificationModel(_Response):
+    verified: bool
+    citation_validity: float
+    groundedness_score: float
+    cited_count: int
+    stripped_citations: List[int]
+    ungrounded_count: int
+    uncited_count: int
+    sentences: List[SentenceVerificationModel]
+
+
 class AskResponse(_Response):
     answer: Optional[str]
     found: bool
     model: Optional[ModelInfo]
     sources: List[AskSource]
     usage: Optional[Usage]
+    verification: Optional[VerificationModel] = None
     detail: Optional[str] = Field(None, description="Only when no passage reached rag_min_similarity")
 
 
@@ -1025,7 +1047,7 @@ def create_app(allowed_hosts: Optional[List[str]] = None, instance: Optional[str
         llm = None
         if not req.no_answer:
             from upii.analysis.llm import LocalLLM
-            from upii.core.errors import ModelError
+            from upii.core.errors import ModelError, ModelUnavailableError
 
             try:
                 # local_only -> always Ollama; otherwise the server's llm_provider setting.
@@ -1037,8 +1059,9 @@ def create_app(allowed_hosts: Optional[List[str]] = None, instance: Optional[str
                                "No local answer model: Ollama is not reachable. "
                                "Start Ollama, or send no_answer=true for retrieval only.")
 
-        # Only passages at or above rag_min_similarity; none -> "not found", no model call.
-        results = retrieve(req.question, config.rag_max_chunks, config.rag_min_similarity)
+        # Only passages at or above min_similarity; none -> "not found", no model call.
+        eff_min_sim = config.rag_min_similarity if req.min_similarity is None else req.min_similarity
+        results = retrieve(req.question, config.rag_max_chunks, eff_min_sim)
         docs = document_index(results)
         sources = []
         for rank, r in enumerate(results, start=1):
@@ -1058,32 +1081,35 @@ def create_app(allowed_hosts: Optional[List[str]] = None, instance: Optional[str
 
         if llm is None:  # no_answer: retrieval only
             return {"answer": None, "found": bool(sources), "model": None, "sources": sources,
-                    "usage": None}
+                    "usage": None, "verification": None}
         if not sources:
             from upii.analysis.llm import NOT_FOUND_MESSAGE
+            from upii.analysis.verification import verify_answer
 
             return {"answer": NOT_FOUND_MESSAGE, "found": False, "model": None, "sources": [],
                     "usage": None,
-                    "detail": f"No passage reached rag_min_similarity {config.rag_min_similarity}; "
+                    "verification": verify_answer(NOT_FOUND_MESSAGE, [], found=False, cited=[]).to_dict(),
+                    "detail": f"No passage reached rag_min_similarity {eff_min_sim}; "
                               "no model was called."}
 
         try:
             answer = llm.answer(req.question, results)
-        except Exception as e:
-            raise APIError(500, "generation_failed", "Answer generation failed.") from e
-        if req.local_only and llm.is_mock:
-            # Ollama answered the probe but generation failed; never pass off a mock.
+        except ModelUnavailableError as e:
+            # Whatever local_only says: no model replied, so there is no answer to return.
             raise APIError(503, "local_model_unavailable",
                            "Local generation failed. "
-                           "Check `ollama list`, or send no_answer=true for retrieval only.")
+                           "Check `ollama list`, or send no_answer=true for retrieval only.") from e
+        except Exception as e:
+            raise APIError(500, "generation_failed", "Answer generation failed.") from e
         # Only the sources the answer cites; a not-found answer lists none.
         cited = [sources[n - 1] for n in answer.cited] if answer.found else []
         usage = answer.usage.to_dict() if answer.usage is not None else None
         if usage is not None:
             # Counts, latency and model name only; the question stays hashed, no text is logged.
             _note(request, query=req.question, results=len(sources), usage=usage)
+        verification = answer.verification.to_dict() if getattr(answer, "verification", None) is not None else None
         return {"answer": answer.text, "found": answer.found, "model": _shown_model(request, llm.model_info()), "sources": cited,
-                "usage": usage}
+                "usage": usage, "verification": verification}
 
     @app.get("/sources", dependencies=auth, response_model=SourcesResponse, response_model_exclude_unset=True, responses={400: _ERROR_BODY, 401: _ERROR_BODY, 405: _ERROR_BODY})
     def sources(request: Request):

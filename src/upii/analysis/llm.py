@@ -11,7 +11,12 @@ from ipaddress import ip_address
 from typing import Dict, List, Optional, Tuple
 from upii.core.config import config
 from upii.core.types import Chunk
-from upii.core.errors import ModelError
+from upii.core.errors import ModelError, ModelUnavailableError
+from upii.analysis.verification import (
+    VerificationResult,
+    sanitize_citations,
+    verify_answer,
+)
 
 PROVIDERS = ("local", "remote")
 
@@ -22,9 +27,12 @@ _UNSPECIFIED_HOST_IS_LOCAL = True
 # The model's abstention signal, and the message shown in its place.
 NOT_FOUND_TOKEN = "NOT_FOUND"
 NOT_FOUND_MESSAGE = "Not found in your memory."
+# Citations as the choice between a first and a second answer has always read them: one plain
+# number of up to three digits. Lists and padded numbers are cited and shown, but do not
+# change which answer that is.
+_PLAIN_CITATION_RE = re.compile(r"\[(\d{1,3})\]")
 _NOT_FOUND_RE = re.compile(r"\bNOT_FOUND\b")
 _NOT_FOUND_VARIANT_RE = re.compile(r"\bNOT[ -]?FOUND\b")  # NOT FOUND, NOT-FOUND, NOTFOUND
-_CITATION_RE = re.compile(r"\[(\d{1,3})\]")
 
 # Re-ask once when a found answer cites no source (T-062). Module constant for now;
 # moving it to config is a follow-up (config.py is outside this change).
@@ -49,8 +57,7 @@ class Usage:
 
     ``input_tokens`` / ``output_tokens`` come from the model response (Ollama
     ``prompt_eval_count`` / ``eval_count``; Gemini ``usageMetadata.promptTokenCount`` /
-    ``candidatesTokenCount``). When the response carries no count (mock mode, an error
-    reply), :func:`estimate_tokens` fills it in and ``estimated`` is True.
+    ``candidatesTokenCount``). When the response carries no count (an error reply), :func:`estimate_tokens` fills it in and ``estimated`` is True.
     ``latency_ms`` is wall-clock time around the call, retries included.
     """
     input_tokens: int
@@ -72,6 +79,7 @@ class Answer:
     cited: List[int] = field(default_factory=list)  # 1-based indices into the chunks given
     usage: Optional[Usage] = None  # None when no model was called; with a re-ask, both calls summed
     reask: Optional[Usage] = None  # the re-ask call alone; None when there was no re-ask (internal)
+    verification: Optional[VerificationResult] = None  # deterministic citation & groundedness check
 
 
 def _sum_usage(first: Usage, second: Usage) -> Usage:
@@ -176,7 +184,8 @@ class LocalLLM:
         return "local" if self._is_loopback(host) else f"remote({display})"
 
     def model_info(self) -> Dict[str, str]:
-        """The model that answers (read after generating: Ollama can drop to mock mid-call).
+        """The model that answers. Provider "mock" means that none does: Ollama is unreachable
+        or the last call failed, and :meth:`generate` raises instead of replying.
 
         Returns location "local" for any Ollama on a loopback address (localhost,
         127.0.0.x, ::1) or when the host is unset (defaults to localhost). Returns
@@ -245,7 +254,6 @@ class LocalLLM:
             n_in = estimate_tokens(prompt)
         if n_out is None:
             n_out = estimate_tokens(text)
-        # model_info() is read after the call: Ollama can drop to mock mid-call.
         return text, Usage(input_tokens=int(n_in), output_tokens=int(n_out), latency_ms=latency_ms,
                            model=self.model_info()["name"], estimated=estimated)
 
@@ -263,7 +271,13 @@ class LocalLLM:
                           self._count(meta.get("candidatesTokenCount")))
 
         if self.is_mock:
-            return "This is a simulated AI response (Ollama not connected).", (None, None)
+            # Look again: the user may have started Ollama since the last failure.
+            self.is_mock = False
+            self._check_ollama_connection()
+            if self.is_mock:
+                raise ModelUnavailableError(
+                    "Ollama is not reachable, so there is no model to answer. "
+                    "Start Ollama (`ollama serve`) and try again.")
 
         try:
             response = ollama.generate(model=self.model, prompt=prompt)
@@ -271,10 +285,11 @@ class LocalLLM:
             try:
                 print(f"[WARN] GPU Generation failed ({e_gpu}). Retrying with CPU only...")
                 response = ollama.generate(model=self.model, prompt=prompt, options={'num_gpu': 0})
-            except Exception:
-                print(f"[WARN] Generation failed. System entering Mock Mode resiliency.")
+            except Exception as e_cpu:
                 self.is_mock = True
-                return "This is a simulated AI response (Ollama failed).", (None, None)
+                raise ModelUnavailableError(
+                    f"The model '{self.model}' did not answer. Check that it is installed "
+                    f"(`ollama list`), or install it with `ollama pull {self.model}`.") from e_cpu
         return response['response'], (self._count(response.get('prompt_eval_count')),
                                        self._count(response.get('eval_count')))
 
@@ -318,7 +333,7 @@ Answer:"""
 Answer:"""
 
     def _is_provider_error(self, text: str) -> bool:
-        """True for mock replies and provider failures (not a model answer worth re-asking)."""
+        """True for provider failures (not a model answer worth re-asking)."""
         return self.is_mock or text.startswith(_PROVIDER_ERROR_PREFIXES)
 
     def answer(self, question: str, chunks: List[Chunk]) -> "Answer":
@@ -336,10 +351,13 @@ Answer:"""
 
         A found answer that cites nothing is asked once more with a stricter instruction
         to cite (``REASK_UNCITED``). The second answer is kept only if it cites at least
-        one source and every [n] in it is a source that was in the context; otherwise
+        one source as a plain [n] and every such [n] is a source that was in the context; otherwise
         the first answer is returned unchanged (found, ``cited=[]``), and callers show
-        the closest passage as before. Never more than one re-ask; mock replies and
-        provider errors are not re-asked. ``usage`` then covers both calls.
+        the closest passage as before. Never more than one re-ask; provider errors are not
+        re-asked. ``usage`` then covers both calls.
+
+        Raises :class:`ModelUnavailableError` when the model does not reply, at the first call
+        or at the re-ask. There is no stand-in answer.
 
         If the re-ask replies with the ``NOT_FOUND`` token (or an uncited uppercase
         variant, the same rule as the first call), the answer is not found (T-063): a
@@ -347,33 +365,62 @@ Answer:"""
         reported as an abstention, not as an uncited answer.
         """
         if not chunks:
-            return Answer(text=NOT_FOUND_MESSAGE, found=False, cited=[])
+            return Answer(
+                text=NOT_FOUND_MESSAGE,
+                found=False,
+                cited=[],
+                verification=verify_answer(NOT_FOUND_MESSAGE, [], found=False, cited=[]),
+            )
         text, usage = self._generate_with_usage(self._answer_prompt(question, chunks))
         raw = (text or "").strip()
         # The model was called, so even an abstention carries its usage.
         if _NOT_FOUND_RE.search(raw):
-            return Answer(text=NOT_FOUND_MESSAGE, found=False, cited=[], usage=usage)
-        cited = sorted({int(n) for n in _CITATION_RE.findall(raw) if 1 <= int(n) <= len(chunks)})
+            return Answer(
+                text=NOT_FOUND_MESSAGE,
+                found=False,
+                cited=[],
+                usage=usage,
+                verification=verify_answer(NOT_FOUND_MESSAGE, chunks, found=False, cited=[]),
+            )
+        cleaned, cited, stripped = sanitize_citations(raw, len(chunks))
         # Uppercase NOT FOUND / NOT-FOUND without citations -> abstain.
         if not cited and _NOT_FOUND_VARIANT_RE.search(raw):
-            return Answer(text=NOT_FOUND_MESSAGE, found=False, cited=[], usage=usage)
+            return Answer(
+                text=NOT_FOUND_MESSAGE,
+                found=False,
+                cited=[],
+                usage=usage,
+                verification=verify_answer(NOT_FOUND_MESSAGE, chunks, found=False, cited=[]),
+            )
         if cited or not REASK_UNCITED or self._is_provider_error(raw):
-            return Answer(text=raw, found=True, cited=cited, usage=usage)
+            v = verify_answer(cleaned, chunks, found=True, cited=cited, stripped_citations=stripped)
+            return Answer(text=cleaned, found=True, cited=cited, usage=usage, verification=v)
 
+        # A model lost here raises, as on the first call: an answer cut short is no answer.
         text2, usage2 = self._generate_with_usage(self._reask_prompt(question, chunks))
         total = _sum_usage(usage, usage2)
         raw2 = (text2 or "").strip()
-        numbers = [int(n) for n in _CITATION_RE.findall(raw2)]
+        numbers = [int(n) for n in _PLAIN_CITATION_RE.findall(raw2)]
         # The re-ask abstains with the token: not found (T-063). Same rule as the first call.
         if not self._is_provider_error(raw2) and (
                 _NOT_FOUND_RE.search(raw2)
                 or (not any(1 <= n <= len(chunks) for n in numbers) and _NOT_FOUND_VARIANT_RE.search(raw2))):
-            return Answer(text=NOT_FOUND_MESSAGE, found=False, cited=[], usage=total, reask=usage2)
+            return Answer(
+                text=NOT_FOUND_MESSAGE,
+                found=False,
+                cited=[],
+                usage=total,
+                reask=usage2,
+                verification=verify_answer(NOT_FOUND_MESSAGE, chunks, found=False, cited=[]),
+            )
         keep = (numbers and all(1 <= n <= len(chunks) for n in numbers)
                 and not self._is_provider_error(raw2))
         if keep:
-            return Answer(text=raw2, found=True, cited=sorted(set(numbers)), usage=total, reask=usage2)
-        return Answer(text=raw, found=True, cited=[], usage=total, reask=usage2)
+            cleaned2, cited2, stripped2 = sanitize_citations(raw2, len(chunks))
+            v2 = verify_answer(cleaned2, chunks, found=True, cited=cited2, stripped_citations=stripped2)
+            return Answer(text=cleaned2, found=True, cited=cited2, usage=total, reask=usage2, verification=v2)
+        v1 = verify_answer(cleaned, chunks, found=True, cited=[], stripped_citations=stripped)
+        return Answer(text=cleaned, found=True, cited=[], usage=total, reask=usage2, verification=v1)
 
     def answer_with_citations(self, question: str, chunks: List[Chunk]) -> str:
         """Generates an answer using the provided chunks as context (raw model text)."""

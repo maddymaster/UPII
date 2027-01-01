@@ -85,7 +85,7 @@ interfaces are still moving.
 
 - **More than cosine similarity.** The Context Rehydrator is built to fuse three signals — semantic (vectors), temporal ("what was I working on last week"), and relational (a local knowledge graph of people, projects, orgs, populated on ingest) — into one ranked context window, with per-signal contributions visible via `upii ask --debug`. Retrieval is measured on a committed labelled set; [eval/README.md](https://github.com/maddymaster/UPII/blob/main/eval/README.md) shows how to reproduce it with one command. The relational signal defaults to weight 0.15 (see [Status](#status)).
 - **Consent-gated ambient capture.** A filesystem watcher keeps memory current, but sources are explicitly enabled and ambient events pass through an approval inbox before entering durable memory. Calendar events are staged the same way. Email bodies from a `.mbox` ingest have passport/ID values, card numbers, phone numbers, email addresses, and URLs redacted before storage.
-- **Graceful degradation.** No GPU, no API key, no internet? Retrieval still works. Without Ollama, `upii ask` returns a deterministic mock answer that is labelled as simulated.
+- **Graceful degradation.** No GPU, no API key, no internet? Retrieval still works. Without Ollama, `upii ask` says that no model is available, and `upii ask --no-answer` still shows the matching passages. It never prints a stand-in answer.
 - **Reproducible hashes.** Re-ingesting the same corpus reproduces the same chunk hashes (`tests/test_chunk_determinism.py`). Citations stay stable across re-indexes; re-embedding is cache-safe.
 
 ## Quickstart
@@ -135,7 +135,7 @@ use as memory. [docs/demo_runbook.md](https://github.com/maddymaster/UPII/blob/m
 
 ### Models
 
-First run downloads the embedding model (`all-MiniLM-L6-v2`) — the only download UPII ever needs. Once it is cached, UPII sets `HF_HUB_OFFLINE=1` and `TRANSFORMERS_OFFLINE=1` for itself, so it never waits on a Hugging Face check and works with no network. To let it check for model updates, set `HF_HUB_OFFLINE=0` (any value you set yourself is left alone). For local reasoning, install [Ollama](https://ollama.com) and `ollama pull llama3.2` (the default answer model); without it, UPII falls back to retrieval + a labelled mock answer, so it always responds.
+First run downloads the embedding model (`all-MiniLM-L6-v2`) — the only download UPII ever needs. Once it is cached, UPII sets `HF_HUB_OFFLINE=1` and `TRANSFORMERS_OFFLINE=1` for itself, so it never waits on a Hugging Face check and works with no network. To let it check for model updates, set `HF_HUB_OFFLINE=0` (any value you set yourself is left alone). For local reasoning, install [Ollama](https://ollama.com) and `ollama pull llama3.2` (the default answer model); without it, retrieval still works (`upii ask --no-answer`), and `upii ask` says that no model is available.
 
 To use another local model, set it in `.upii_config.yaml` in your memory folder, for example
 `llm_model: qwen3.6:35b-a3b-mtp-q4_K_M` (the model in the example above). Larger local models

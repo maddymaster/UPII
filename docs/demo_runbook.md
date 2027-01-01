@@ -217,7 +217,7 @@ Turn Wi-Fi back on.
 | Symptom | Check |
 |---|---|
 | `Not found` for a question that should answer | You are not in `~/upii-demo` (`pwd`), or the ingest did not run there. |
-| `Answered by: mock` | Ollama is not running: open the Ollama app, then `ollama list`. |
+| `No answer: Ollama is not reachable` | Ollama is not running: open the Ollama app, then `ollama list`. |
 | `Answered by: llama3.2` | `.upii_config.yaml` is missing from `~/upii-demo` (the reset deleted it): recreate it (step 0). |
 | An answer takes about 35 seconds | The model was unloaded: check `ollama ps` and the keep-alive (step 1). |
 | `**` around words in an answer | Wrong checkout: it must be `3db9efc` (step 0). |

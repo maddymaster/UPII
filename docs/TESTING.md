@@ -17,7 +17,8 @@ model download on first run. Everything runs on your machine.
   supported — a dependency isn't ready for it.)
 - **git**, and ~500 MB free disk (most of it the one-time model download).
 - **Ollama is optional.** With it, `upii ask` uses a real local LLM; without it,
-  answers fall back to a deterministic mock and the tool still works end-to-end.
+  `upii ask --no-answer` still shows the matching passages, and `upii ask` tells you
+  that no model is available.
   If you want the real thing: install from https://ollama.com, then
   `ollama pull llama3.2`.
 
@@ -97,8 +98,8 @@ upii ask "What is the Q3 budget?"
 ```
 **What you should see:** a written answer that **cites its sources** by chunk ID.
 - If you installed Ollama, it's a real generated answer.
-- If not, you'll see a note that it's a simulated/mock response — **this is
-  expected**, not a failure. The retrieval underneath is real either way.
+- If not, you'll see `No answer:` with what to start — **this is expected**, not a
+  failure. Add `--no-answer` to see the passages it found.
 
 ---
 
@@ -288,8 +289,8 @@ For each of these, a one-liner is plenty:
 6. **Anything confusing** — unclear output, a command that did something
    surprising, wording in this guide that didn't match reality.
 
-The 👀-flagged items (empty knowledge graph, all-zero Relational column, mock LLM
-answer without Ollama) are **known and expected** — no need to report those unless
+The 👀-flagged items (empty knowledge graph, all-zero Relational column, `No answer:`
+without Ollama) are **known and expected** — no need to report those unless
 they behave differently than described here.
 
 Thank you 🙏 — a fresh pair of eyes on a clean machine catches things we can't.

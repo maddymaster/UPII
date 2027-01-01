@@ -97,6 +97,10 @@ Rules that apply to every endpoint:
 
 ## POST /ask → `AskResponse`
 
+The request takes an optional `min_similarity` from 0 to 1. Left out or null, the server uses
+`rag_min_similarity` (default `0.20`; the `UPII_RAG_MIN_SIMILARITY` environment variable
+overrides it, and a value outside 0 to 1 there is ignored).
+
 | Field | Type | Holds |
 |---|---|---|
 | `answer` | string or null | The answer; `Not found in your memory.` when nothing was found; null with `no_answer` |
@@ -115,7 +119,20 @@ Rules that apply to every endpoint:
 | `usage.latency_ms` | int | Wall-clock time of the model call(s) |
 | `usage.model` | string | Model name |
 | `usage.estimated` | bool | True when the model gave no counts and they were estimated |
-| `detail` | string | **Sometimes**: only when no passage reached `rag_min_similarity` |
+| `verification` | object or null | Check of the answer against the passages it cites; null with `no_answer` |
+| `verification.verified` | bool | Sources matched: every sentence shares enough words with the passages it cites, and the quotations found in it are in one of them. This compares words and does not prove a claim; see the known gaps in `demo_attributed_synthesis.md` |
+| `verification.groundedness_score` | number | Share of supported sentences, 0 to 1 |
+| `verification.citation_validity` | number | Share of the citation numbers given that exist, 0 to 1 |
+| `verification.cited_count` | int | Sources cited |
+| `verification.stripped_citations` | list of int | Citation numbers removed because no such source was given |
+| `verification.ungrounded_count`, `verification.uncited_count` | int | Sentences not supported, and those of them with no citation |
+| `verification.sentences[]` | list | `text`, `cited`, `supported`, `overlap`, `quoted_spans_ok`, `reason` (`supported`, `uncited`, `no_content`, `low_overlap`, `unverified_quote`) |
+| `detail` | string | **Sometimes**: only when no passage reached `min_similarity` |
+
+Check `found` first: for a not-found answer nothing was claimed, so `verified` is true and both
+scores are 1. When no local model replies, at the first call or when the answer is asked again for
+citations, the reply is `503 local_model_unavailable` whatever `local_only` says. A request that finds
+no passage needs no model and still returns 200 with `local_only: false`.
 
 `usage` holds counts, latency and the model name only, never prompt or answer text.
 

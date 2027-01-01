@@ -66,6 +66,20 @@ Versions remain `0.x` until signed installers ship as `v1.0.0`.
   cannot read, is refused with a message saying so.
 - A `location_tags` key in a Markdown or text file's front matter no longer changes how
   the file is chunked; only Office extraction turns on the location header.
+- Answers carry a deterministic check of their own sources. `POST /ask` and the MCP tool
+  `upii_ask` return a `verification` result, and `upii ask` prints "Sources matched" or "Sources
+  not matched" from it, with any invented citation numbers that were removed. No extra model
+  call. The check compares words and does not prove a claim: sources match when every sentence
+  shares enough words with the passages it cites and the quotations found in it are there too.
+  Sentences in every script count, with or without spaces between words. The field is called
+  `verified`. Known gaps are listed in `docs/demo_attributed_synthesis.md`. Citation
+  numbers with no such source are removed from the answer text, and lists such as `[1, 2]` become
+  `[1][2]`.
+- `min_similarity` per request on the CLI, HTTP API and MCP, and `UPII_RAG_MIN_SIMILARITY`, to
+  answer "not found" when the best passage is not close enough.
+- `eval/run_attributed_synthesis_eval.py`, a local evaluation of citations, groundedness and
+  abstention. It stops without a report if the local model is missing. See
+  `docs/demo_attributed_synthesis.md`.
 
 ### Changed
 
@@ -82,6 +96,12 @@ Versions remain `0.x` until signed installers ship as `v1.0.0`.
   clean folder. `docs/packaging_and_release.md` covers the pipeline, checking downloads and the
   manual signing steps. No signing runs in CI, there is no Intel macOS build, and dependency versions
   are recorded but not locked.
+- **No stand-in answers.** When Ollama is not running, or the model is not installed, `upii ask`
+  and `upii write` print what to start and exit with code 1, and `POST /ask` returns 503
+  `local_model_unavailable` whatever `local_only` says. Before, `upii ask`, `upii write` and
+  `local_only: false` returned a simulated reply. `upii ask --no-answer` works without a model. The
+  overlay and the MCP server find Ollama again once it is started, with no restart.
+- `upii_ask` (MCP) refuses a `min_similarity` outside 0 to 1, as the HTTP API does.
 - Retrieval fusion (D-1): the relational signal is enabled by default at weight 0.15
   (previously 0), and the temporal weight is 0.10 (previously 0.25). Relational scores are
   IDF-weighted and summed across the entities named in the query; entities present in more
