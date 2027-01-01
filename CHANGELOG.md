@@ -24,10 +24,12 @@ Versions remain `0.x` until signed installers ship as `v1.0.0`.
   - `.xlsx`: every sheet, with its name, its header row and each row as `column: value`
     pairs. Formula cells give the value Excel last calculated, not the formula; a formula
     that was never calculated reads as empty. The `_xHHHH_` escapes that Excel and
-    XlsxWriter write are decoded once: `_x005F_` (an escaped underscore) and control
-    characters such as the `_x000D_` of a Windows line break. Any other `_xHHHH_` is
-    kept as written. A chart tab without a chart no longer stops the workbook from
-    being read.
+    XlsxWriter write are decoded once, in each formatted part of a cell on its own:
+    only `_x005F_` (an escaped underscore), `_x0009_` (tab), `_x000A_` and `_x000D_`
+    (line breaks). Every other `_xHHHH_` is kept as written, and a cell that decoding
+    would leave empty keeps its saved text. Known limit: openpyxl saves a typed code
+    such as `A_x000D_B` without marking it, exactly like a line break, so it reads as
+    "A B". A chart tab without a chart no longer stops the workbook from being read.
   - `.pptx`: slide titles, text, tables and speaker notes. A line break inside a
     paragraph (Shift+Enter) keeps the words on either side apart. A slide whose only
     text is its title and speaker notes is cited as the slide as well as its notes.

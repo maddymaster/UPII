@@ -1119,8 +1119,9 @@ def test_xlsxwriter_escapes_are_decoded_once(name, part):
 
 def test_openpyxl_strings_are_read_as_saved_next_to_xlsxwriter(tmp_path):
     # openpyxl does not escape when it writes, so a literal code it saved stays as
-    # typed; only "_x005F_" (an escaped underscore in any reader) and control-character
-    # escapes are decoded. Side by side with the XlsxWriter file above.
+    # typed, except the four decoded codes: "_x005F_" and tab and line-break codes.
+    # A typed A_x000D_B reads as a line break (a written limit, CHANGELOG). Side by
+    # side with the XlsxWriter file above.
     import openpyxl
     path = tmp_path / "openpyxl.xlsx"
     workbook = openpyxl.Workbook()
@@ -1137,7 +1138,7 @@ def test_openpyxl_strings_are_read_as_saved_next_to_xlsxwriter(tmp_path):
 
 def test_shared_string_count_mismatch_is_a_named_error(tmp_path, monkeypatch):
     import upii.ingestion.loader as loader_module
-    monkeypatch.setattr(loader_module, "_raw_shared_strings", lambda path: ["only one"])
+    monkeypatch.setattr(loader_module, "_shared_strings", lambda path: ["only one"])
     loader = LocalLoader()
     assert list(loader.load(_fixture("xlsxwriter_shared.xlsx"))) == []
     (_, message), = loader.errors
@@ -1198,3 +1199,116 @@ def test_rich_text_shared_strings_keep_every_run_but_not_phonetic_text(tmp_path)
     doc, = list(LocalLoader().load(str(path)))
     assert "Columns: Bold_x0041_ | C2 |" in doc.content
     assert "PHONETIC" not in doc.content
+
+
+# -- Excel code decoding (H-179) -------------------------------------------------
+
+def _sheet_rows(doc):
+    """{row number: text after the tag} for every tagged row line of a one-sheet book."""
+    rows = {}
+    for line in doc.content.splitlines():
+        match = re.match(r"\[Sheet [^\]]*, row (\d+)\] (.*) \[Sheet [^\]]*, row \d+\]$", line)
+        if match:
+            rows[int(match.group(1))] = match.group(2)
+    return rows
+
+
+def test_openpyxl_codes_never_lose_a_row_or_add_a_control_character(tmp_path):
+    # H-179 #1: openpyxl writes these as inline strings without escaping them.
+    import openpyxl
+    path = tmp_path / "codes.xlsx"
+    workbook = openpyxl.Workbook()
+    for value in ["Code", "A_x005F_B", "A_x000D_B", "_x000D_", "A_x0000_B", "end"]:
+        workbook.active.append([value])
+    workbook.save(path)
+    loader = LocalLoader()
+    doc, = list(loader.load(str(path)))
+    assert loader.errors == []
+    assert _sheet_rows(doc) == {
+        1: "Columns: Code", 2: "Code: A_B", 3: "Code: A B", 4: "Code: _x000D_",
+        5: "Code: A_x0000_B", 6: "Code: end"}
+    assert "\x00" not in doc.content and "\r" not in doc.content
+
+
+def _rich_variant(tmp_path, mode, parts_xml):
+    """A copy of an XlsxWriter fixture whose first header cell (C1) holds parts_xml,
+    in the shared strings table ("shared") or inline in the sheet ("inline")."""
+    if mode == "shared":
+        source, part, old = "xlsxwriter_shared.xlsx", "xl/sharedStrings.xml", b"<si><t>C1</t></si>"
+        new = b"<si>" + parts_xml + b"</si>"
+    else:
+        source, part, old = "xlsxwriter_inline.xlsx", "xl/worksheets/sheet1.xml", b"<is><t>C1</t></is>"
+        new = b"<is>" + parts_xml + b"</is>"
+    path = tmp_path / f"{mode}.xlsx"
+    _repack(_fixture(source), path, _sub(part, old, new))
+    loader = LocalLoader()
+    doc, = list(loader.load(str(path)))
+    assert loader.errors == []
+    return _sheet_rows(doc)[1].split(" | ")[0]
+
+
+@pytest.mark.parametrize("mode", ["shared", "inline"])
+def test_code_split_by_formatting_is_not_decoded(tmp_path, mode):
+    # H-179 #2: XlsxWriter write_rich_string("A_x00", bold, "0D_B") saves two parts,
+    # neither of them a code; joined before decoding they would read "A B".
+    bold = b'<r><t>A_x00</t></r><r><rPr><b/></rPr><t>0D_B</t></r>'
+    assert _rich_variant(tmp_path, mode, bold) == "Columns: A_x000D_B"
+
+
+@pytest.mark.parametrize("mode", ["shared", "inline"])
+def test_real_code_split_across_parts_stays_as_written(tmp_path, mode):
+    split = b'<r><t>North_x00</t></r><r><rPr><b/></rPr><t>0D_South</t></r>'
+    assert _rich_variant(tmp_path, mode, split) == "Columns: North_x000D_South"
+
+
+@pytest.mark.parametrize("mode", ["shared", "inline"])
+def test_codes_inside_each_part_are_decoded(tmp_path, mode):
+    parts = b'<r><t>North_x000D_</t></r><r><rPr><b/></rPr><t xml:space="preserve">_x000A_South_x005F_x0041_</t></r>'
+    assert _rich_variant(tmp_path, mode, parts) == "Columns: North South_x0041_"
+
+
+@pytest.mark.parametrize("mode", ["shared", "inline"])
+@pytest.mark.parametrize("text,expected", [
+    (b"A_x0009_B_x000A_C", "A B C"),          # tab and line feed are decoded
+    (b"A_x0000_B", "A_x0000_B"),              # other control codes stay as written
+    (b"A_x0001_B_x001F_C", "A_x0001_B_x001F_C"),
+    (b"A_x0041_B", "A_x0041_B"),              # not a control code
+])
+def test_only_underscore_tab_and_line_break_codes_are_decoded(tmp_path, mode, text, expected):
+    assert _rich_variant(tmp_path, mode, b"<t>" + text + b"</t>") == "Columns: " + expected
+
+
+@pytest.mark.parametrize("mode", ["shared", "inline"])
+@pytest.mark.parametrize("text", [b"_x000D_", b"_x0009__x000A_", b"_x000D_ _x000A_"])
+def test_decoding_never_empties_a_cell(tmp_path, mode, text):
+    # Decoded, these are only whitespace; the saved text is kept so the cell and its
+    # row stay.
+    assert _rich_variant(tmp_path, mode, b'<t xml:space="preserve">' + text + b"</t>") == \
+        "Columns: " + " ".join(text.decode().split())
+
+
+def test_cached_formula_text_is_read_as_saved(tmp_path):
+    # A formula's cached text result (t="str") is not a shared or inline string and
+    # is not decoded.
+    path = tmp_path / "formula.xlsx"
+    _repack(_fixture("xlsxwriter_shared.xlsx"), path, _sub(
+        "xl/worksheets/sheet1.xml", b'<c r="A1" t="s"><v>0</v></c>',
+        b'<c r="A1" t="str"><f>"A_x000D_B"</f><v>A_x000D_B</v></c>'))
+    doc, = list(LocalLoader().load(str(path)))
+    assert _sheet_rows(doc)[1].startswith("Columns: A_x000D_B | C2")
+
+
+def test_inline_strings_without_cell_references_are_placed_like_openpyxl(tmp_path):
+    # Cell references (r="A2") are optional; cells are then numbered by counting.
+    path = tmp_path / "norefs.xlsx"
+    def strip_refs(name, data):
+        if name == "xl/worksheets/sheet1.xml":
+            return re.sub(rb' r="[A-Z]+\d+"', b"", data)
+        return data
+    _repack(_fixture("xlsxwriter_inline.xlsx"), path, strip_refs)
+    assert _load_one_path(path).content == ESCAPES_EXPECTED
+
+
+def _load_one_path(path):
+    doc, = list(LocalLoader().load(str(path)))
+    return doc

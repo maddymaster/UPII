@@ -681,22 +681,48 @@ def _check_links(path: str, ext: str) -> int:
 _XML_ESCAPE = re.compile(r"_x([0-9A-Fa-f]{4})_")
 
 
-def _decode_xml_escapes(text: str) -> str:
-    """Decode the ``_xHHHH_`` escapes Excel and XlsxWriter write into cell strings.
+# The only codes decoded: an escaped underscore, tab, line feed and carriage return.
+_DECODED_CODES = {0x5F: "_", 0x09: "\t", 0x0A: "\n", 0x0D: "\r"}
 
-    One left-to-right pass. ``_x005F_`` (an escaped underscore) and ``_x0000_`` to
-    ``_x001F_`` (control characters such as the CR of a Windows line break) are decoded;
-    any other ``_xHHHH_`` is left as written, so a literal code such as ``SKU_x0041_``
-    saved by a program that does not escape stays as typed.
+
+def _decode_xml_escapes(text: str) -> str:
+    """Decode the ``_xHHHH_`` escapes Excel and XlsxWriter write into one text part.
+
+    One left-to-right pass. Only ``_x005F_`` (an escaped underscore), ``_x0009_``,
+    ``_x000A_`` and ``_x000D_`` (tab and line breaks) are decoded. Every other
+    ``_xHHHH_``, including other control codes such as ``_x0000_``, is left as written,
+    so a literal code such as ``SKU_x0041_`` stays as typed and no raw control
+    character reaches the text.
     """
-    def replace(match):
-        code = int(match.group(1), 16)
-        if code == 0x5F:
-            return "_"
-        if code < 0x20:
-            return chr(code)
-        return match.group(0)
-    return _XML_ESCAPE.sub(replace, text)
+    return _XML_ESCAPE.sub(lambda m: _DECODED_CODES.get(int(m.group(1), 16), m.group(0)), text)
+
+
+def _string_parts(node) -> list:
+    """The text parts of an ``<si>`` or ``<is>`` element: its plain text or each
+    rich-text run, in order. Phonetic runs (``<rPh>``) are left out, as openpyxl does."""
+    parts = []
+    for child in node:
+        name = _local(child.tag)
+        if name == "t":
+            parts.append(child.text or "")
+        elif name == "r":
+            parts.extend(t.text or "" for t in child.iter(f"{_SHEET_NS}t"))
+    return parts
+
+
+def _decode_parts(parts: list) -> str:
+    """One cell string from its saved text parts.
+
+    Each part is decoded on its own and the results are joined, so a code split by a
+    formatting change (``A_x00`` + bold ``0D_B``) is not decoded. If decoding would
+    leave nothing but whitespace where the saved text had some, the saved text is kept,
+    so a cell holding only ``_x000D_`` and its row are never lost.
+    """
+    decoded = "".join(_decode_xml_escapes(p) for p in parts)
+    saved = "".join(parts)
+    if not decoded.split() and saved.split():
+        return saved
+    return decoded
 
 
 _SHARED_STRINGS_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"
@@ -713,14 +739,13 @@ def _content_type_parts(archive, content_type: str) -> list:
             if o.get("ContentType") == content_type]
 
 
-def _raw_shared_strings(path: str) -> list:
-    """The workbook's shared strings exactly as saved, escapes not yet decoded.
+def _shared_strings(path: str) -> list:
+    """The workbook's shared strings, each decoded part by part (see _decode_parts).
 
-    openpyxl removes every "x005F_" from shared strings, which turns ``A_x005F_x005F_B``
-    into ``A_B`` and cannot be undone, so the table is read here instead, from the same
-    part openpyxl uses (the first one listed with the shared strings content type).
-    Each entry joins the text of its plain and rich-text runs; phonetic runs are left
-    out, as openpyxl does.
+    openpyxl joins the parts of each entry and removes every "x005F_", which turns
+    ``A_x005F_x005F_B`` into ``A_B`` and cannot be undone, so the table is read here
+    instead, from the same part openpyxl uses (the first one listed with the shared
+    strings content type).
     """
     import zipfile
     from xml.etree import ElementTree
@@ -730,17 +755,46 @@ def _raw_shared_strings(path: str) -> list:
         if not parts:
             return []
         root = ElementTree.fromstring(archive.read(parts[0]))
-    strings = []
-    for si in root.iter(f"{_SHEET_NS}si"):
-        texts = []
-        for child in si:
-            name = _local(child.tag)
-            if name == "t":
-                texts.append(child.text or "")
-            elif name == "r":
-                texts.extend(t.text or "" for t in child.iter(f"{_SHEET_NS}t"))
-        strings.append("".join(texts))
-    return strings
+    return [_decode_parts(_string_parts(si)) for si in root.iter(f"{_SHEET_NS}si")]
+
+
+def _inline_strings(path: str, sheet_part: str) -> dict:
+    """The inline strings of one worksheet, decoded part by part, keyed by (row, column).
+
+    openpyxl joins the parts of an inline string before the loader sees it, so the
+    sheet XML is read here. Rows and columns are numbered as openpyxl numbers them:
+    from the ``r`` attributes, or by counting when a file leaves them out.
+    """
+    import zipfile
+    from xml.etree import ElementTree
+    from openpyxl.utils.cell import coordinate_to_tuple
+
+    found = {}
+    row_counter = col_counter = 0
+    with zipfile.ZipFile(path) as archive, archive.open(sheet_part) as source:
+        for event, element in ElementTree.iterparse(source, events=("start", "end")):
+            name = element.tag
+            if event == "start":
+                if name == f"{_SHEET_NS}row":
+                    r = element.get("r")
+                    row_counter = int(r) if r else row_counter + 1
+                    col_counter = 0
+                continue
+            if name == f"{_SHEET_NS}c":
+                ref = element.get("r")
+                if ref:
+                    row, col_counter = coordinate_to_tuple(ref)
+                else:
+                    col_counter += 1
+                    row = row_counter
+                if element.get("t") == "inlineStr":
+                    node = element.find(f"{_SHEET_NS}is")
+                    if node is not None:
+                        found[(row, col_counter)] = _decode_parts(_string_parts(node))
+                element.clear()
+            elif name == f"{_SHEET_NS}row":
+                element.clear()
+    return found
 
 
 def _with_empty_chart_rels(path: str):
@@ -784,7 +838,7 @@ def _extract_xlsx(path: str):
 
     declared = _check_links(path, '.xlsx')
     source, empty_charts = _with_empty_chart_rels(path)
-    raw_strings = _raw_shared_strings(path)
+    shared_strings = _shared_strings(path)
 
     # data_only=True returns the value Excel cached for each formula cell, not the
     # formula. A formula that was never calculated (some generators do not cache
@@ -809,16 +863,20 @@ def _extract_xlsx(path: str):
                 f"damaged .xlsx: the workbook declares {declared} sheets but only "
                 f"{len(workbook.sheetnames)} could be read; open it in Excel and save it again")
         for sheet in workbook.worksheets:
-            # Give each sheet the shared strings as saved (see _raw_shared_strings);
-            # string cells are decoded once below. openpyxl has no public way to do
-            # this, so the table length is checked before it is swapped in.
+            # Give each sheet the shared strings decoded part by part (see
+            # _shared_strings). openpyxl has no public way to do this, so the table
+            # length is checked before it is swapped in.
             current = getattr(sheet, "_shared_strings", None)
-            if current is None or len(current) != len(raw_strings):
+            if current is None or len(current) != len(shared_strings):
                 raise IngestionError(
                     f"could not read the shared strings of sheet '{_sheet_title(sheet.title)}' "
                     f"(openpyxl found {'none' if current is None else len(current)}, the "
-                    f"file lists {len(raw_strings)}); open it in Excel and save it again")
-            sheet._shared_strings = raw_strings
+                    f"file lists {len(shared_strings)}); open it in Excel and save it again")
+            if not getattr(sheet, "_worksheet_path", None):
+                raise IngestionError(
+                    f"could not find the part of sheet '{_sheet_title(sheet.title)}'; "
+                    f"open it in Excel and save it again")
+            sheet._shared_strings = shared_strings
         sheets, lines = [], []
         for sheet in workbook.worksheets:
             # Read every row and column in the sheet, not only the range its
@@ -830,9 +888,12 @@ def _extract_xlsx(path: str):
             rows = []
             header = None
             row_number = 0
+            # Inline strings decoded part by part replace openpyxl's joined values.
+            # Cached formula results (t="str") are read as saved.
+            inline = _inline_strings(path, sheet._worksheet_path)
             for row in sheet.iter_rows():
-                values = [getattr(c, "value", None) for c in row]
-                values = [_decode_xml_escapes(v) if isinstance(v, str) else v for v in values]
+                values = [inline.get((getattr(c, "row", None), getattr(c, "column", None)),
+                                     getattr(c, "value", None)) for c in row]
                 numbers = [c.row for c in row if getattr(c, "row", None) is not None]
                 row_number = numbers[0] if numbers else row_number + 1
                 texts = [_format_cell(v) for v in values]
