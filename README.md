@@ -2,7 +2,7 @@
 
 **Local-first memory for AI. Ingest your notes and documents, ask questions, and get answers that cite their sources. Your corpus stays on your device unless you choose a remote answer model.**
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://github.com/maddymaster/UPII/blob/main/LICENSE)
+[![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-blue.svg)](https://github.com/maddymaster/UPII/blob/main/LICENSE)
 [![Python 3.10–3.12](https://img.shields.io/badge/python-3.10%E2%80%933.12-blue.svg)](https://www.python.org/downloads/)
 
 A real run on the sample corpus in `demo_dataset/` (notes from an invented company), with a local model:
@@ -351,6 +351,14 @@ pip install -e ".[dev]" && pytest tests/ -q
 
 Hard constraints for any change: local-first (no required cloud dependency), deterministic ingestion (same input ⇒ same chunk hashes), and consent-gating for any ambient capture path. See `tests/test_chunk_determinism.py` for the invariants that must hold.
 
+UPII is offered under two licences (see below), so before a pull request from you can be merged we will ask you to agree in writing that DataFrontier may offer your contribution under both.
+
 ## License
 
-MIT © 2026 Maddy
+Copyright © 2026-2027 DataFrontier Innovations Private Limited.
+
+UPII is free software under the [GNU Affero General Public License, version 3](https://github.com/maddymaster/UPII/blob/main/LICENSE). If you change UPII and distribute it, or let others use your changed version over a network, you must offer them its source code under the same licence.
+
+UPII is built for one developer's personal projects: one user on one machine, without support. Companies that need team features, support, or terms other than the AGPL can get a commercial licence from DataFrontier. See [COMMERCIAL.md](https://github.com/maddymaster/UPII/blob/main/COMMERCIAL.md).
+
+Releases up to and including 0.10.1, and all code published in this repository before this change, stay available under the MIT licence.

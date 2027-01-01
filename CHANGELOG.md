@@ -16,6 +16,9 @@ Versions remain `0.x` until signed installers ship as `v1.0.0`.
 
 ### Changed
 
+- Licence: UPII is now under AGPL-3.0, with a commercial licence available from DataFrontier.
+  Releases up to and including 0.10.1, and code published before this change, stay available
+  under MIT.
 - Retrieval fusion (D-1): the relational signal is enabled by default at weight 0.15
   (previously 0), and the temporal weight is 0.10 (previously 0.25). Relational scores are
   IDF-weighted and summed across the entities named in the query; entities present in more
