@@ -10,7 +10,8 @@ semantics are defined once:
 - **edit**    — a changed file keeps its path but gets a new ``content_hash``; the prior
                 version at that path (chunks + vectors + metadata) is removed first.
 - **delete**  — removing a file purges its chunks, vectors and metadata, unless another
-                file still holds the same bytes.
+                file still holds the same bytes. Before the content is left to another
+                file, that file is checked on disk (see ``_release_path``).
 - **repair**  — a document whose vectors were never written (a failed or killed ingest)
                 is indexed again by the next ingest instead of being skipped.
 
@@ -19,6 +20,9 @@ chunk id is a pure function of (chunk text, chunker config). Storage is therefor
 function of the corpus + config — re-ingesting converges to an identical state.
 """
 
+import hashlib
+import logging
+import os
 from dataclasses import dataclass
 from typing import List, Optional, Set, Tuple
 
@@ -29,6 +33,75 @@ from upii.analysis.entity_extractor import EntityExtractor
 
 # One shared extractor: its regexes compile once, and it is stateless per call.
 _ENTITY_EXTRACTOR = EntityExtractor()
+
+logger = logging.getLogger(__name__)
+
+# Connector items stored under a path that is not a file: email messages
+# ("<mbox>#<message-id>") and calendar events ("<file>#<event-id>", whose source type
+# may be the file's extension).
+_VIRTUAL_SOURCE_TYPES = ("email", "calendar")
+
+
+def _is_local_file_path(path: str, source_type: str) -> bool:
+    """True if ``path`` names a file on this machine that can be checked on disk.
+
+    Connector items are not files: their path has a ``#<id>`` suffix or a scheme, or is
+    not absolute. A path containing "#" counts as a file only while such a file exists.
+    """
+    if source_type in _VIRTUAL_SOURCE_TYPES or "://" in path or not os.path.isabs(path):
+        return False
+    return "#" not in path or os.path.lexists(path)
+
+
+def _still_holds(path: str, source_type: str, content_hash: str) -> bool:
+    """Whether the holder at ``path`` still holds ``content_hash``.
+
+    Connector items cannot be checked and are kept. A local file that is gone, is not a
+    regular file, or now holds other bytes no longer holds it. If the file cannot be
+    read for another reason (a permission error, a disk that is not mounted), it is
+    kept and a warning is logged: its content is never dropped on a guess.
+    """
+    if not _is_local_file_path(path, source_type):
+        return True
+    sha256 = hashlib.sha256()
+    try:
+        if not os.path.isfile(path):
+            return False
+        with open(path, "rb") as fh:
+            for block in iter(lambda: fh.read(65536), b""):
+                sha256.update(block)
+    except (FileNotFoundError, NotADirectoryError, IsADirectoryError):
+        return False
+    except OSError as exc:
+        logger.warning("could not check %s, keeping its stored content: %s", path, exc)
+        return True
+    return sha256.hexdigest() == content_hash
+
+
+def _release_path(db, content_hash: str, path: str) -> bool:
+    """Record that ``path`` no longer holds ``content_hash``; keep the content only for
+    the other paths that still hold it.
+
+    Every other recorded holder is checked (``_still_holds``); one that no longer holds
+    the bytes is dropped too. Holders are never judged by whether a scan saw them, so a
+    partial folder ingest leaves files outside it alone. If the document's own path is
+    gone, the first remaining holder by path takes over, with its own source type and
+    first ingest time. Returns True if some holder keeps the content, False if none is
+    left (the caller then deletes it).
+    """
+    db.drop_document_path(path, content_hash)
+    kept = []
+    for holder in db.get_document_paths(content_hash):
+        if _still_holds(holder["source_path"], holder["source_type"], content_hash):
+            kept.append(holder["source_path"])
+        else:
+            db.drop_document_path(holder["source_path"], content_hash)
+    if not kept:
+        return False
+    stored = db.get_document_by_hash(content_hash)
+    if stored is not None and stored.path not in kept:
+        db.move_document(content_hash, kept[0])
+    return True
 
 
 @dataclass
@@ -59,7 +132,7 @@ def _purge_prior_versions(doc: Document, db, vector_store, before_delete=None) -
         if prior["content_hash"] == doc.content_hash:
             continue
         versions += 1
-        if db.release_document_path(prior["doc_id"], doc.path):
+        if _release_path(db, prior["content_hash"], doc.path):
             continue
         if before_delete is not None:
             before_delete()
@@ -94,18 +167,17 @@ def _ingest_core(doc, db, vector_store, embedder, chunker, force, flush=None, in
     #    be new here (a copy) or have held something else before (an edit that made it
     #    match another file), so record its path and drop its prior version.
     if stored is not None and not force and not repair:
-        if stored.path != doc.path:
-            db.add_document_path(doc_id, doc.path)
         versions, removed = _purge_prior_versions(doc, db, vector_store, before_delete=flush)
+        if db.get_path_hash(doc.path) != doc.content_hash:
+            db.set_document_path(doc.path, doc.content_hash, doc.source_type)
         return IngestResult(status="updated" if versions else "skipped", doc_id=doc_id,
                             content_hash=doc.content_hash, removed_chunks=removed,
                             doc_path=doc.path), []
 
     # 2. Edit: drop any prior version of this file before writing the new one.
+    # A repair keeps the document's tasks: the caller extracts them again and
+    # DB.add_tasks skips any task already stored, so a completed task stays completed.
     versions, removed = _purge_prior_versions(doc, db, vector_store, before_delete=flush)
-    if repair:
-        # The interrupted run may already have extracted tasks; the caller does it again.
-        db.delete_tasks_for_doc(doc_id)
 
     # 3. Chunk + embed.
     chunks = chunker.chunk(doc)
@@ -241,8 +313,8 @@ def remove_document(db, vector_store, *, path: Optional[str] = None, content_has
     """Remove document(s) and their chunks/vectors/metadata.
 
     Provide ``path`` (removes every version stored at that path — the delete-a-file
-    case; a version another file still holds only loses this path) or ``content_hash`` (removes one specific version). Returns the number of
-    chunks purged.
+    case; a version another file still holds only loses this path) or ``content_hash``
+    (removes one specific version, for every path). Returns the number of chunks purged.
     """
     if path is None and content_hash is None:
         raise ValueError("remove_document requires path or content_hash")
@@ -252,7 +324,7 @@ def remove_document(db, vector_store, *, path: Optional[str] = None, content_has
         hashes = [content_hash]
     else:
         hashes = [d["content_hash"] for d in db.get_documents_by_path(path)
-                  if not db.release_document_path(d["doc_id"], path)]
+                  if not _release_path(db, d["content_hash"], path)]
 
     removed = 0
     for h in hashes:

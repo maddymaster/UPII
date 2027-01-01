@@ -88,13 +88,22 @@ CREATE TABLE IF NOT EXISTS query_logs (
 ## 3. Interfaces & Invariants
 
 ### Document Invariants
-1.  **Content Uniqueness**: `content_hash` MUST be unique. If a user ingests `note_A.txt` and `note_B.txt` containing identical text, only ONE `documents` row exists. Its `source_path` is one of the files; each other file has a row in `document_aliases (source_path, doc_id)`.
-    *   Editing or removing one of the files releases only its path. The document is deleted when its last path is released.
+1.  **Content Uniqueness**: `content_hash` MUST be unique. If a user ingests `note_A.txt` and `note_B.txt` containing identical text, only ONE `documents` row exists. Its `source_path`, `source_type` and `ingestion_time` are those of one of the files. Every path that holds stored content has one row in `document_paths`:
+        ```sql
+        CREATE TABLE IF NOT EXISTS document_paths (
+            source_path TEXT PRIMARY KEY,       -- one current content per path
+            content_hash TEXT NOT NULL,
+            source_type TEXT NOT NULL,          -- from the file itself, never its metadata
+            first_ingested_at TIMESTAMP NOT NULL
+        );
+        ```
+    *   Editing or removing one of the files releases only its path. Every other path holding that content is then checked: a local file must still exist and hash to the same `content_hash`, or it is released too. Connector items (paths such as `<mbox>#<message-id>` or `<file>#<event-id>`) are not files and are kept; a file that cannot be read for another reason is kept. If the document's own path was released, the first remaining path takes over with its own `source_type` and `first_ingested_at` as `ingestion_time` (`metadata` and `created_at` stay). The document is deleted when no path is left.
+    *   A store written before this table gets one row per document, from its own path, when it is first opened. Further copies are recorded when they are next ingested.
 2.  **Immutability**: Once ingested, `documents.text` (implied via chunks) does not change. If a file changes, it is a NEW ingestion event (new hash). Old version might be pruned or kept as history (pruning preferred for v0.5).
 
 ### Chunk & Embedding Linkage
 *   **Linkage Rule**: `chunks.chunk_id` == `VectorDB.id`.
-*   **Consistency**: SQLite and LanceDB share no transaction. A document is listed in `unindexed_documents` in the same transaction that stores its row, and removed from it once its vectors are written. A document still listed after a failed or killed ingest is indexed again by the next ingest of that content, not skipped.
+*   **Consistency**: SQLite and LanceDB share no transaction. A document is listed in `unindexed_documents (doc_id TEXT PRIMARY KEY)` in the same transaction that stores its row, and removed from it once its vectors are written. A document still listed after a failed or killed ingest is indexed again by the next ingest of that content with the same chunk settings, not skipped; its existing tasks are kept. A partly written vector batch, an interrupted delete, a forced batch of identical files, changed chunk settings and concurrent writers are not covered.
 *   **Deletion**: Deleting a `document` cascades to `chunks` (SQL). Application logic must explicitly delete corresponding IDs from LanceDB using the list of deleted `chunk_id`s.
 
 ---

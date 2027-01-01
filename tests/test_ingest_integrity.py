@@ -188,7 +188,7 @@ def test_failed_vector_write_is_repaired_by_the_next_ingest(env, ingest):
     assert ingest(db, broken, a).status == "skipped"
 
 
-def test_repair_replaces_partial_vectors_and_tasks(env):
+def test_repair_replaces_partial_vectors_and_keeps_tasks(env):
     """Killed after the vectors were written but before that was recorded."""
     db, vec, tmp = env
     a = _write(tmp / "a.md", "important memory")
@@ -200,7 +200,7 @@ def test_repair_replaces_partial_vectors_and_tasks(env):
 
     _single(db, vec, a)
     assert _stored(db, vec) == ["important memory"]  # one vector row, not two
-    assert db.get_tasks() == []
+    assert [t.task_id for t in db.get_tasks()] == ["t1"]  # the repair keeps the user's tasks
 
 
 def test_copies_in_one_batch_are_embedded_once(env):
@@ -217,9 +217,334 @@ def test_store_from_an_earlier_version_is_upgraded_in_place(env):
     a = _write(tmp / "a.md", "kept text")
     _single(db, vec, a)
     conn = db.get_connection()
-    conn.executescript("DROP TABLE document_aliases; DROP TABLE unindexed_documents;")
+    conn.executescript("DROP TABLE document_paths; DROP TABLE unindexed_documents;")
     conn.close()
 
     db.init_db()
     assert _single(db, vec, a).status == "skipped"  # not mistaken for an unfinished ingest
     assert _stored(db, vec) == ["kept text"]
+
+
+# -- H-171: each holder keeps its own type and time ---------------------------------
+def _types(db):
+    return [(d["path"].rsplit("/", 1)[-1].rsplit("\\", 1)[-1], d["source_type"])
+            for d in db.list_documents()]
+
+
+class _StoredChunksEngine:
+    """Search over the real vector store rows: every chunk whose text contains the
+    query, so MCP filtering runs on what is actually stored."""
+
+    def __init__(self, vec):
+        self.vec = vec
+
+    def search(self, query, time_filter=None, limit=8, **kw):
+        from types import SimpleNamespace
+        return [SimpleNamespace(chunk_hash=r["id"], doc_hash=r["doc_id"], text=r["text"],
+                                score=1.0, signals={})
+                for r in self.vec.chunk_rows() if query in r["text"]][:limit]
+
+
+def _mcp_search(db, vec, expose, query="red"):
+    from upii.mcp.config import MCPConfig
+    from upii.mcp.service import MCPService
+    cfg = MCPConfig(enabled=True)
+    cfg.expose_sources = expose
+    service = MCPService(mcp_config=cfg, search_engine=_StoredChunksEngine(vec), db=db)
+    return [(r["doc_path"].rsplit("/", 1)[-1].rsplit("\\", 1)[-1], r["source"])
+            for r in service.search(query)]
+
+
+@pytest.mark.parametrize("change", ["delete", "edit"])
+@pytest.mark.parametrize("order", ["md_first", "txt_first"])
+def test_copy_that_takes_over_keeps_its_own_type(env, change, order):
+    db, vec, tmp = env
+    a, b = _write(tmp / "a.md", "red"), _write(tmp / "b.txt", "red")
+    for path in ((a, b) if order == "md_first" else (b, a)):
+        _single(db, vec, path)
+    if change == "delete":
+        a.unlink()
+        remove_document(db, vec, path=str(a))
+    else:
+        _single(db, vec, _write(a, "blue"))
+    assert ("b.txt", "txt") in _types(db)
+    assert ("b.txt", "md") not in _types(db)
+    assert _mcp_search(db, vec, ["md"]) == []
+    assert _mcp_search(db, vec, ["txt"]) == [("b.txt", "txt")]
+    assert _mcp_search(db, vec, "all") == [("b.txt", "txt")]
+
+
+def test_forced_ingest_of_a_copy_stores_its_own_type(env):
+    db, vec, tmp = env
+    a, b = _write(tmp / "a.md", "red"), _write(tmp / "b.txt", "red")
+    _single(db, vec, a)
+    _single(db, vec, b, force=True)
+    assert _types(db) == [("b.txt", "txt")]
+    assert _mcp_search(db, vec, ["md"]) == []
+
+
+def test_copy_that_takes_over_keeps_its_own_first_ingest_time(env):
+    db, vec, tmp = env
+    a, b = _write(tmp / "a.md", "red"), _write(tmp / "b.txt", "red")
+    _single(db, vec, a)
+    _single(db, vec, b)
+    conn = db.get_connection()
+    conn.execute("UPDATE document_paths SET first_ingested_at = '2026-01-02 03:04:05' "
+                 "WHERE source_path = ?", (str(b),))
+    conn.commit()
+    conn.close()
+    remove_document(db, vec, path=str(a))
+    doc, = db.list_documents()
+    assert (doc["source_type"], str(doc["ingestion_time"])) == ("txt", "2026-01-02 03:04:05")
+
+
+def test_reingesting_a_path_keeps_its_first_ingest_time(env):
+    db, vec, tmp = env
+    a = _write(tmp / "a.md", "red")
+    _single(db, vec, a)
+    conn = db.get_connection()
+    conn.execute("UPDATE document_paths SET first_ingested_at = '2026-01-02 03:04:05'")
+    conn.commit()
+    conn.close()
+    _single(db, vec, a)
+    _single(db, vec, a, force=True)
+    conn = db.get_connection()
+    try:
+        assert conn.execute("SELECT first_ingested_at FROM document_paths").fetchall() == \
+            [("2026-01-02 03:04:05",)]
+    finally:
+        conn.close()
+
+
+# -- H-171: a copy is checked before the content is left to it ----------------------
+def _folder(db, vec, folder):
+    return ingest_documents(LocalLoader().load(str(folder)), db, vec, HashEmbedder(),
+                            RecursiveChunker())
+
+
+def _paths(db):
+    return sorted(d["path"].rsplit("/", 1)[-1].rsplit("\\", 1)[-1] for d in db.list_documents())
+
+
+@pytest.mark.parametrize("change", ["delete", "empty", "rename"])
+def test_folder_ingest_drops_text_no_live_file_holds(env, change):
+    db, vec, tmp = env
+    folder = tmp / "notes"
+    folder.mkdir()
+    a, b = _write(folder / "a.md", "red"), _write(folder / "b.md", "red")
+    _folder(db, vec, folder)
+    if change == "delete":
+        b.unlink()
+    elif change == "empty":
+        b.write_bytes(b"")
+    else:
+        b.rename(folder / "c.md")
+    _write(a, "blue")
+    _folder(db, vec, folder)
+    _folder(db, vec, folder)
+    if change == "rename":
+        assert _stored(db, vec) == ["blue", "red"]
+        assert _paths(db) == ["a.md", "c.md"]
+        assert _mcp_search(db, vec, "all") == [("c.md", "md")]
+    else:
+        assert _stored(db, vec) == ["blue"]
+        assert _paths(db) == ["a.md"]
+        assert _mcp_search(db, vec, "all") == []
+
+
+def test_copy_outside_a_partial_folder_scan_keeps_the_text(env):
+    db, vec, tmp = env
+    one, two = tmp / "one", tmp / "two"
+    one.mkdir()
+    two.mkdir()
+    a, b = _write(one / "a.md", "red"), _write(two / "b.md", "red")
+    _folder(db, vec, one)
+    _folder(db, vec, two)
+    _write(a, "blue")
+    _folder(db, vec, one)  # two/ is not scanned; b still holds red on disk
+    assert _stored(db, vec) == ["blue", "red"]
+    assert _mcp_search(db, vec, "all") == [("b.md", "md")]
+
+
+def _connector_doc(path, source_type, text):
+    from datetime import datetime
+    from upii.core.types import Document
+    return Document(path=path, content_hash=hashlib.sha256(text.encode()).hexdigest(),
+                    content=text, created_at=datetime.now(), source_type=source_type,
+                    metadata={})
+
+
+@pytest.mark.parametrize("suffix,source_type", [
+    ("inbox.mbox#msg-1", "email"),
+    ("work.ics#event-7", "calendar"),
+    ("work.ics#event-8", "ics"),          # a calendar event read as its file's type
+    ("feed#item", "md"),
+    ("archive-message-1", "email"),       # a connector item by source type alone
+])
+def test_connector_item_is_never_dropped_by_the_disk_check(env, suffix, source_type):
+    db, vec, tmp = env
+    a = _write(tmp / "a.md", "red")
+    _single(db, vec, a)
+    doc = _connector_doc(str(tmp / suffix), source_type, "red")
+    doc.content_hash = _docs(a)[0].content_hash  # the same stored content
+    ingest_document(doc, db, vec, HashEmbedder(), RecursiveChunker())
+    a.unlink()
+    remove_document(db, vec, path=str(a))
+    assert _stored(db, vec) == ["red"]
+    assert _paths(db) == [suffix]
+
+
+def test_copy_that_cannot_be_read_is_kept_with_a_warning(env, caplog):
+    db, vec, tmp = env
+    a, b = _write(tmp / "a.md", "red"), _write(tmp / "b.md", "red")
+    _single(db, vec, a)
+    _single(db, vec, b)
+    real_open = open
+
+    def guarded_open(path, *args, **kwargs):
+        if str(path) == str(b):
+            raise PermissionError(13, "Permission denied", str(b))
+        return real_open(path, *args, **kwargs)
+
+    with patch("builtins.open", guarded_open):
+        _single(db, vec, _write(a, "blue"))
+    assert _stored(db, vec) == ["blue", "red"]
+    assert _paths(db) == ["a.md", "b.md"]
+    assert "could not check" in caplog.text
+
+
+def test_reused_bytes_under_another_path_do_not_revive_a_removed_copy(env):
+    db, vec, tmp = env
+    a, b = _write(tmp / "a.md", "red"), _write(tmp / "b.md", "red")
+    res = _batch(db, vec, a, b)[0]
+    assert remove_document(db, vec, content_hash=res.content_hash) == 1
+    c = _write(tmp / "c.md", "red")
+    _single(db, vec, c)
+    c.unlink()
+    remove_document(db, vec, path=str(c))
+    assert _stored(db, vec) == []  # b's old record does not keep the text
+    assert db.list_documents() == []
+
+
+def test_each_path_holds_exactly_one_content(env):
+    db, vec, tmp = env
+    a, b, c = (_write(tmp / n, "red") for n in ("a.md", "b.md", "c.md"))
+    _batch(db, vec, a, b, c)
+    _single(db, vec, _write(b, "blue"))
+    _single(db, vec, c, force=True)
+    conn = db.get_connection()
+    try:
+        rows = conn.execute("SELECT source_path, COUNT(*) FROM document_paths "
+                            "GROUP BY source_path").fetchall()
+    finally:
+        conn.close()
+    assert sorted(n for _, n in rows) == [1, 1, 1]
+
+
+# -- H-171: repair keeps the user's tasks -------------------------------------------
+def _tasks(db):
+    return sorted((t.description, t.status) for t in db.get_tasks())
+
+
+def _extract(db, results):
+    from upii.analysis.nlp import TaskExtractor
+    for r in results:
+        db.add_tasks(TaskExtractor().extract(r.chunks or []))
+
+
+def test_repair_keeps_a_completed_task(env):
+    db, vec, tmp = env
+    a = _write(tmp / "a.md", "TODO: test task")
+    _extract(db, [_single(db, vec, a)])
+    task, = db.get_tasks()
+    db.update_task_status(task.task_id, "done")
+    broken = BrokenOnce(vec)
+    with pytest.raises(StorageError):
+        _single(db, broken, a, force=True)
+    broken.fixed = True
+    _extract(db, [_single(db, broken, a)])
+    assert _tasks(db) == [("test task", "done")]
+
+
+def test_repair_after_a_failed_batch_flush_adds_no_task_twice(env):
+    db, vec, tmp = env
+    a = _write(tmp / "a.md", "TODO: first task\nTODO: first task\nTODO: other task")
+    broken = BrokenOnce(vec)
+    with pytest.raises(StorageError):
+        # The batch callback stores the tasks before the failing flush.
+        ingest_documents(_docs(a), db, broken, HashEmbedder(), RecursiveChunker(),
+                         on_result=lambda r: _extract(db, [r]))
+    first = [t for t in db.get_tasks() if t.description == "first task"]
+    db.update_task_status(first[0].task_id, "done")
+    broken.fixed = True
+    _extract(db, _batch(db, broken, a))
+    assert _stored(db, vec) == [_docs(a)[0].content]
+    assert _tasks(db) == [("first task", "done"), ("first task", "pending"),
+                          ("other task", "pending")]
+
+
+def test_repeated_line_gives_both_tasks_on_first_ingest_and_after_repair(env):
+    db, vec, tmp = env
+    a = _write(tmp / "a.md", "TODO: water plants\nTODO: water plants")
+    broken = BrokenOnce(vec)
+    with pytest.raises(StorageError):
+        ingest_documents(_docs(a), db, broken, HashEmbedder(), RecursiveChunker(),
+                         on_result=lambda r: _extract(db, [r]))
+    assert _tasks(db) == [("water plants", "pending")] * 2
+    broken.fixed = True
+    _extract(db, _batch(db, broken, a))
+    assert _tasks(db) == [("water plants", "pending")] * 2
+
+    b = _write(tmp / "b.md", "TODO: feed cat\nTODO: feed cat")
+    _extract(db, [_single(db, vec, b)])
+    assert _tasks(db).count(("feed cat", "pending")) == 2
+
+
+def test_forced_reingest_does_not_duplicate_tasks(env):
+    db, vec, tmp = env
+    a = _write(tmp / "a.md", "TODO: call bank")
+    _extract(db, [_single(db, vec, a)])
+    _extract(db, [_single(db, vec, a, force=True)])
+    assert _tasks(db) == [("call bank", "pending")]
+
+
+# -- H-171: schema ---------------------------------------------------------------
+def test_schema_is_the_two_approved_tables_without_extra_indexes(env):
+    db, _, _ = env
+    conn = db.get_connection()
+    try:
+        columns = {t: [(c[1], c[2], c[3], c[5]) for c in conn.execute(f"PRAGMA table_info({t})")]
+                   for t in ("document_paths", "unindexed_documents")}
+        indexes = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND sql IS NOT NULL "
+            "AND tbl_name IN ('document_paths', 'unindexed_documents')").fetchall()
+        names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master")}
+    finally:
+        conn.close()
+    assert columns == {
+        "document_paths": [("source_path", "TEXT", 0, 1), ("content_hash", "TEXT", 1, 0),
+                           ("source_type", "TEXT", 1, 0), ("first_ingested_at", "TIMESTAMP", 1, 0)],
+        "unindexed_documents": [("doc_id", "TEXT", 0, 1)],
+    }
+    assert indexes == []
+    assert "document_aliases" not in names and "idx_aliases_doc" not in names
+
+
+def test_store_from_an_earlier_version_records_each_document_path(env):
+    db, vec, tmp = env
+    a, b = _write(tmp / "a.md", "red"), _write(tmp / "b.txt", "blue")
+    _batch(db, vec, a, b)
+    conn = db.get_connection()
+    conn.executescript("DROP TABLE document_paths; DROP TABLE unindexed_documents;")
+    conn.close()
+    db.init_db()
+    conn = db.get_connection()
+    try:
+        rows = sorted(conn.execute("SELECT source_path, source_type FROM document_paths"))
+    finally:
+        conn.close()
+    assert rows == [(str(a), "md"), (str(b), "txt")]
+    c = _write(tmp / "c.md", "red")
+    _single(db, vec, c)
+    remove_document(db, vec, path=str(a))
+    assert _paths(db) == ["b.txt", "c.md"]
