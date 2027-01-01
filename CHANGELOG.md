@@ -126,6 +126,37 @@ Versions remain `0.x` until signed installers ship as `v1.0.0`.
   Python. `upii.spec` now builds from `scripts/release/upii_binary.py`, which handles that case
   first. The release build also runs `ingest` and `search` with the new binary and stops on either
   message.
+- Editing a file so that its content matches another stored file no longer leaves the
+  file's old text in memory. Ingesting such a file again also clears old text left by
+  earlier versions.
+- Removing or editing one of several files with identical content no longer removes that
+  content from memory while another copy still holds the same bytes on disk. Each copy
+  is recorded with its own path, file type and first ingest time, and a copy that takes
+  over is listed and filtered (for example by MCP source filters) with its own type.
+  The other copies are checked on disk only when a file lets go of its content: when it
+  is ingested again with different content, or removed with `remove_document` from
+  Python. Ingesting unchanged files, and deleting a file on disk, do not run the check.
+  A copy is dropped only when its folder can be read and the file is gone, is not a
+  regular file, or holds other bytes. If the folder is missing or cannot be read (an
+  unmounted drive, a permission error), the copy is kept and a warning is logged, so a
+  copy whose whole folder was deleted stays searchable until it is removed. Connector
+  items (email messages, calendar events) are not files and are kept. Copies ingested
+  before this change are recorded the next time they are ingested; when a store from an
+  earlier version is first opened, each document's own path is recorded, with the file
+  type the earlier version stored, in the same transaction that creates the table.
+  Known limits: a deleted file whose name contains `#` (for example `b#1.txt`) is taken
+  for a connector item and stays searchable; removing a symbolic link can leave the file
+  it pointed to listed with the link's file type; wrong file types recorded by a forced
+  ingest on an earlier version are carried over when the store is upgraded.
+- An ingest that stops before its vectors are written (full disk, killed process) is
+  completed by ingesting the same files again with the same chunk settings; it used to
+  be skipped and stay missing from search. Tasks the user already has, including
+  completed ones, are kept, and extracting the same text again (a repair or a forced
+  ingest) no longer adds the same task twice. Not repaired automatically: a vector
+  write that partly succeeded, an interrupted delete, a forced ingest of identical files
+  in one batch, a change of chunk settings, and two processes writing at once. Only
+  documents marked as unfinished by this version are repaired: documents left unindexed
+  by earlier versions are not detected.
 
 ## [0.10.1] - 2026-12-26
 
