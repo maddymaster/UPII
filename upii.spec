@@ -17,7 +17,7 @@ datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
 
 
 a = Analysis(
-    ['src/upii/cli.py'],
+    ['scripts/release/upii_binary.py'],
     pathex=['src'],
     binaries=binaries,
     datas=datas,
@@ -41,7 +41,8 @@ exe = EXE(
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
-    upx=True,
+    # No UPX: the runners do not ship it, and UPX-packed binaries break macOS code signing.
+    upx=False,
     upx_exclude=[],
     runtime_tmpdir=None,
     console=True,

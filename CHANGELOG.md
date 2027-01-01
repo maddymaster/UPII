@@ -19,6 +19,16 @@ Versions remain `0.x` until signed installers ship as `v1.0.0`.
 - Licence: UPII is now under AGPL-3.0, with a commercial licence available from DataFrontier.
   Releases up to and including 0.10.1, and code published before this change, stay available
   under MIT.
+- Release builds. `release.yml` builds on pinned runners (`macos-15` Apple Silicon, `windows-2022`,
+  `ubuntu-22.04`) with `PYTHONHASHSEED=0` and `SOURCE_DATE_EPOCH` set to the commit time. Each binary
+  is named `upii-<version>-<os>-<arch>[.exe]`, so the macOS and Linux files no longer collide as one
+  `upii` release asset, and comes with a SHA-256 and a `BUILD_MANIFEST.txt`. A tag push publishes the
+  binaries, the manifests and one checked `SHA256SUMS`; pull-request and manual runs stop after the
+  build, a manual run started from a tag included. A tag that does not match the package version
+  stops the build. `scripts/build.sh` and `scripts/build.bat` build from `upii.spec` and run `upii doctor` in a
+  clean folder. `docs/packaging_and_release.md` covers the pipeline, checking downloads and the
+  manual signing steps. No signing runs in CI, there is no Intel macOS build, and dependency versions
+  are recorded but not locked.
 - Retrieval fusion (D-1): the relational signal is enabled by default at weight 0.15
   (previously 0), and the temporal weight is 0.10 (previously 0.25). Relational scores are
   IDF-weighted and summed across the entities named in the query; entities present in more
@@ -32,6 +42,17 @@ Versions remain `0.x` until signed installers ship as `v1.0.0`.
 - Added the `eval/fusion/` benchmark (198 synthetic documents, 120 queries, 40 dev /
   80 held-out test) and `eval/run_fusion_eval.py`. Recency in that eval is scored against
   the benchmark anchor date (2026-12-30), so its results do not drift over time.
+
+### Fixed
+
+- The Linux binary bundles the CPU build of PyTorch. With the CUDA libraries it was about 3 GB, over
+  GitHub's 2 GiB limit for a release file, which stopped the v0.10.1 GitHub release. The build now
+  fails early if any binary reaches that size.
+- The standalone binary printed `No such option: -B` and a `resource_tracker` warning during
+  `upii ingest` and `upii search`: Python's helper process started the binary again as if it were
+  Python. `upii.spec` now builds from `scripts/release/upii_binary.py`, which handles that case
+  first. The release build also runs `ingest` and `search` with the new binary and stops on either
+  message.
 
 ## [0.10.1] - 2026-12-26
 
