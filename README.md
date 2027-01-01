@@ -297,9 +297,10 @@ Every write path — `ingest`, watch-approve — flows through a single determin
 
 - **Identity is content-addressed.** `doc_id = hash(content)`, `chunk_id = hash(chunk_text, config)`. No random UUIDs, no wall-clock, no path dependence. Same input ⇒ same memory state.
 - **Per-document chunk isolation.** Chunk rows are keyed by `(chunk_id, doc_id)`. Shared text keeps a separate row per document, so delete and edit stay scoped to that file.
-- **Dedup** — re-ingesting unchanged bytes is a no-op.
+- **Dedup** — re-ingesting unchanged bytes writes no chunks or vectors; it may still record the file's path, clear an earlier version of that file, or finish an interrupted ingest. Files with identical bytes share one stored document that records every path with its own file type, so editing or removing one copy keeps the content for the other copies. Those are checked on disk only when a file lets go of its content (an edit, or `remove_document`); a copy whose folder is missing or cannot be read is kept with a warning. See the changelog for the known limits.
 - **Edit** — a changed file re-chunks only what changed; unchanged chunk hashes stay stable; the prior version (chunks + vectors + metadata) is purged.
 - **Delete** — removal cleans chunks, vectors, and metadata together.
+- **Repair** — if an ingest is interrupted before its vectors are written, ingesting the same files again with the same chunk settings completes it and keeps existing tasks. This covers documents marked as unfinished by this version only. A partly written vector batch, an interrupted delete, a forced batch of identical files, changed chunk settings and concurrent writers are not repaired automatically.
 
 Reproduce it yourself:
 
