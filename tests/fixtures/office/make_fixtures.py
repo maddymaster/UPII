@@ -2,7 +2,7 @@
 
     python tests/fixtures/office/make_fixtures.py
 
-Needs the ``office`` extra (python-docx, python-pptx). The .xlsx is written by hand
+Needs the ``office`` extra (python-docx, python-pptx) and xlsxwriter. The .xlsx is written by hand
 because openpyxl does not store cached formula values, and the loader reads exactly
 those. Every zip entry gets a fixed timestamp and the document properties a fixed
 date, so the output bytes do not depend on when or where this script runs.
@@ -204,6 +204,34 @@ def make_not_office() -> bytes:
     return buf.getvalue()
 
 
+# Cell strings that XlsxWriter writes with _xHHHH_ escapes (see _decode_xml_escapes
+# in the loader): a Windows line break, a literal "_x005F_", a literal "_x000D_",
+# a literal code that is not an escape, and two strings with no escape at all.
+ESCAPE_VALUES = ["North\r\nSouth", "A_x005F_B", "A_x000D_B", "SKU_x0041_", "plain_x_y", "tab\there"]
+
+
+def make_xlsxwriter(constant_memory: bool) -> bytes:
+    """A one-sheet workbook written by XlsxWriter (``pip install xlsxwriter``).
+
+    Default mode stores strings in the shared strings table; constant_memory mode
+    writes them inline in the sheet. Both escape the same way.
+    """
+    import tempfile
+    import xlsxwriter
+
+    # XlsxWriter ignores constant_memory when it writes to memory, so write a file.
+    with tempfile.TemporaryDirectory() as folder:
+        path = os.path.join(folder, "book.xlsx")
+        workbook = xlsxwriter.Workbook(path, {"constant_memory": constant_memory})
+        workbook.set_properties({"author": "UPII tests", "created": FIXED})
+        sheet = workbook.add_worksheet("Escapes")
+        sheet.write_row(0, 0, [f"C{i}" for i in range(1, len(ESCAPE_VALUES) + 1)])
+        sheet.write_row(1, 0, ESCAPE_VALUES)
+        workbook.close()
+        with open(path, "rb") as fh:
+            return _normalise_zip(fh.read())
+
+
 def main() -> None:
     xlsx = make_xlsx()
     _write("sample.docx", make_docx())
@@ -213,6 +241,8 @@ def main() -> None:
     _write("truncated.xlsx", xlsx[: len(xlsx) // 2])
     _write("not_office.pptx", make_not_office())
     _write("legacy.doc", b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\x00" * 56)
+    _write("xlsxwriter_shared.xlsx", make_xlsxwriter(constant_memory=False))
+    _write("xlsxwriter_inline.xlsx", make_xlsxwriter(constant_memory=True))
 
 
 if __name__ == "__main__":

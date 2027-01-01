@@ -1,4 +1,5 @@
 import os
+import re
 import hashlib
 from typing import Generator, Optional
 from datetime import datetime
@@ -399,10 +400,40 @@ def _row_cells(row, above=None) -> list:
         if above is not None and tc in above:
             cells.append("")
             continue
-        cells.append(_clean(cell.text))
+        cells.append(_cell_text(cell))
     if above is not None:
         above.update(seen)
     return cells
+
+
+def _cell_text(cell) -> str:
+    """Text of one table cell, with any table nested inside it kept in place.
+
+    python-docx's ``cell.text`` reads only the cell's own paragraphs, so a table inside
+    a Word table cell would be lost. A nested table is written inline as
+    ``[table: a, b / c, d]`` (cells joined by ", ", rows by " / "), at any depth.
+    PowerPoint table cells cannot hold tables and keep using ``cell.text``.
+    """
+    inner = getattr(cell, "iter_inner_content", None)
+    if inner is None:
+        return _clean(cell.text)
+    from docx.table import Table
+
+    parts = []
+    for block in inner():
+        if isinstance(block, Table):
+            above, rows = set(), []
+            for row in block.rows:
+                cells = [c for c in _row_cells(row, above) if c]
+                if cells:
+                    rows.append(", ".join(cells))
+            if rows:
+                parts.append("[table: " + " / ".join(rows) + "]")
+            continue
+        text = _clean(block.text)
+        if text:
+            parts.append(text)
+    return " ".join(parts)
 
 
 def _extract_docx(path: str):
@@ -647,11 +678,113 @@ def _check_links(path: str, ext: str) -> int:
     return len(declared)
 
 
+_XML_ESCAPE = re.compile(r"_x([0-9A-Fa-f]{4})_")
+
+
+def _decode_xml_escapes(text: str) -> str:
+    """Decode the ``_xHHHH_`` escapes Excel and XlsxWriter write into cell strings.
+
+    One left-to-right pass. ``_x005F_`` (an escaped underscore) and ``_x0000_`` to
+    ``_x001F_`` (control characters such as the CR of a Windows line break) are decoded;
+    any other ``_xHHHH_`` is left as written, so a literal code such as ``SKU_x0041_``
+    saved by a program that does not escape stays as typed.
+    """
+    def replace(match):
+        code = int(match.group(1), 16)
+        if code == 0x5F:
+            return "_"
+        if code < 0x20:
+            return chr(code)
+        return match.group(0)
+    return _XML_ESCAPE.sub(replace, text)
+
+
+_SHARED_STRINGS_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"
+_CHARTSHEET_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.chartsheet+xml"
+_CT_NS = "{http://schemas.openxmlformats.org/package/2006/content-types}"
+
+
+def _content_type_parts(archive, content_type: str) -> list:
+    """Part names (without the leading "/") listed with ``content_type``, in file order."""
+    from xml.etree import ElementTree
+
+    root = ElementTree.fromstring(archive.read("[Content_Types].xml"))
+    return [o.get("PartName", "").lstrip("/") for o in root.iter(f"{_CT_NS}Override")
+            if o.get("ContentType") == content_type]
+
+
+def _raw_shared_strings(path: str) -> list:
+    """The workbook's shared strings exactly as saved, escapes not yet decoded.
+
+    openpyxl removes every "x005F_" from shared strings, which turns ``A_x005F_x005F_B``
+    into ``A_B`` and cannot be undone, so the table is read here instead, from the same
+    part openpyxl uses (the first one listed with the shared strings content type).
+    Each entry joins the text of its plain and rich-text runs; phonetic runs are left
+    out, as openpyxl does.
+    """
+    import zipfile
+    from xml.etree import ElementTree
+
+    with zipfile.ZipFile(path) as archive:
+        parts = _content_type_parts(archive, _SHARED_STRINGS_TYPE)
+        if not parts:
+            return []
+        root = ElementTree.fromstring(archive.read(parts[0]))
+    strings = []
+    for si in root.iter(f"{_SHEET_NS}si"):
+        texts = []
+        for child in si:
+            name = _local(child.tag)
+            if name == "t":
+                texts.append(child.text or "")
+            elif name == "r":
+                texts.extend(t.text or "" for t in child.iter(f"{_SHEET_NS}t"))
+        strings.append("".join(texts))
+    return strings
+
+
+def _with_empty_chart_rels(path: str):
+    """``path``, or an in-memory copy of it that openpyxl can open, plus empty chart tabs.
+
+    openpyxl 3.1 cannot open a workbook with a chart tab (chartsheet) that has no
+    relationships part, which is how a chart tab without a chart is saved: it fails with
+    an AttributeError. For each such tab the copy adds an empty relationships part;
+    nothing else changes, and a chart tab has no cells to read either way. Returns the
+    source to open and the part names of the tabs that needed the fix.
+    """
+    import io
+    import posixpath
+    import zipfile
+
+    with zipfile.ZipFile(path) as archive:
+        names = set(archive.namelist())
+        missing = []
+        for part in _content_type_parts(archive, _CHARTSHEET_TYPE):
+            folder, name = posixpath.split(part)
+            rels = posixpath.join(folder, "_rels", name + ".rels")
+            if part in names and rels not in names:
+                missing.append((part, rels))
+        if not missing:
+            return path, []
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as copy:
+            for info in archive.infolist():
+                copy.writestr(info, archive.read(info.filename))
+            for _, rels in missing:
+                copy.writestr(rels, '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                              '<Relationships xmlns="http://schemas.openxmlformats.org/'
+                              'package/2006/relationships"/>')
+    buffer.seek(0)
+    return buffer, [part for part, _ in missing]
+
+
 def _extract_xlsx(path: str):
     import openpyxl
     from openpyxl.utils import get_column_letter
 
     declared = _check_links(path, '.xlsx')
+    source, empty_charts = _with_empty_chart_rels(path)
+    raw_strings = _raw_shared_strings(path)
 
     # data_only=True returns the value Excel cached for each formula cell, not the
     # formula. A formula that was never calculated (some generators do not cache
@@ -661,12 +794,31 @@ def _extract_xlsx(path: str):
         # openpyxl warns about workbook features it ignores (default styles, data
         # validation extensions); they do not affect the cell values read here.
         warnings.simplefilter("ignore", UserWarning)
-        workbook = openpyxl.load_workbook(path, read_only=True, data_only=True)
+        try:
+            workbook = openpyxl.load_workbook(source, read_only=True, data_only=True)
+        except Exception as e:
+            if not empty_charts:
+                raise
+            raise IngestionError(
+                f"the workbook has a chart tab without a chart ({empty_charts[0]}) and "
+                f"could not be read ({type(e).__name__}: {e}); delete that tab or add a "
+                f"chart to it in Excel, save it again, and ingest the new file")
     try:
         if len(workbook.sheetnames) != declared:
             raise IngestionError(
                 f"damaged .xlsx: the workbook declares {declared} sheets but only "
                 f"{len(workbook.sheetnames)} could be read; open it in Excel and save it again")
+        for sheet in workbook.worksheets:
+            # Give each sheet the shared strings as saved (see _raw_shared_strings);
+            # string cells are decoded once below. openpyxl has no public way to do
+            # this, so the table length is checked before it is swapped in.
+            current = getattr(sheet, "_shared_strings", None)
+            if current is None or len(current) != len(raw_strings):
+                raise IngestionError(
+                    f"could not read the shared strings of sheet '{_sheet_title(sheet.title)}' "
+                    f"(openpyxl found {'none' if current is None else len(current)}, the "
+                    f"file lists {len(raw_strings)}); open it in Excel and save it again")
+            sheet._shared_strings = raw_strings
         sheets, lines = [], []
         for sheet in workbook.worksheets:
             # Read every row and column in the sheet, not only the range its
@@ -680,6 +832,7 @@ def _extract_xlsx(path: str):
             row_number = 0
             for row in sheet.iter_rows():
                 values = [getattr(c, "value", None) for c in row]
+                values = [_decode_xml_escapes(v) if isinstance(v, str) else v for v in values]
                 numbers = [c.row for c in row if getattr(c, "row", None) is not None]
                 row_number = numbers[0] if numbers else row_number + 1
                 texts = [_format_cell(v) for v in values]
@@ -722,7 +875,9 @@ def _pptx_shape_lines(shape) -> list:
         return out
     if getattr(shape, "has_text_frame", False) and shape.has_text_frame:
         for paragraph in shape.text_frame.paragraphs:
-            text = _clean("".join(run.text for run in paragraph.runs) or paragraph.text)
+            # paragraph.text writes a line break (<a:br/>, Shift+Enter) as "\v", which
+            # _clean turns into a space; joining the runs would glue the words together.
+            text = _clean(paragraph.text)
             if text:
                 out.append(text)
     return out
@@ -746,6 +901,7 @@ def _extract_pptx(path: str):
                 continue
             for text in _pptx_shape_lines(shape):
                 body.extend(_tagged_lines(tag, text))
+        has_slide_text = bool(body)
         if slide.has_notes_slide:
             notes_frame = slide.notes_slide.notes_text_frame
             if notes_frame is not None:
@@ -754,9 +910,10 @@ def _extract_pptx(path: str):
                     if text:
                         body.extend(_tagged_lines(f"[Slide {number} notes]", text))
         heading = f"## Slide {number}: {title}" if title else f"## Slide {number}"
-        if title and (not body or len(heading) > config.chunk_size // 2):
-            # The title is the slide's only text, or too long for a heading line: it
-            # is also written as tagged lines, so it is cited with its slide.
+        if title and (not has_slide_text or len(heading) > config.chunk_size // 2):
+            # The slide has no text of its own besides the title (at most notes), or
+            # the title is too long for a heading line: the title is also written as
+            # tagged lines, so it is cited with its slide and not only with the notes.
             heading = f"## Slide {number}"
             body = _tagged_lines(tag, "Title: " + title) + body
         if not body:  # an empty slide has nothing to cite

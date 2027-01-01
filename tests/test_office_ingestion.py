@@ -80,7 +80,15 @@ EXPECTED_PPTX = """\
 ## Slide 3
 [Slide 3] Questions and next steps [Slide 3]"""
 
-GOOD = {"sample.docx": EXPECTED_DOCX, "sample.xlsx": EXPECTED_XLSX, "sample.pptx": EXPECTED_PPTX}
+# Written by XlsxWriter in its two modes (make_fixtures.py); see H-176 tests below.
+ESCAPES_EXPECTED = (
+    "## Sheet: Escapes\n"
+    "[Sheet Escapes, row 1] Columns: C1 | C2 | C3 | C4 | C5 | C6 [Sheet Escapes, row 1]\n"
+    "[Sheet Escapes, row 2] C1: North South | C2: A_x005F_B | C3: A_x000D_B | "
+    "C4: SKU_x0041_ | C5: plain_x_y | C6: tab here [Sheet Escapes, row 2]")
+
+GOOD = {"sample.docx": EXPECTED_DOCX, "sample.xlsx": EXPECTED_XLSX, "sample.pptx": EXPECTED_PPTX,
+        "xlsxwriter_shared.xlsx": ESCAPES_EXPECTED, "xlsxwriter_inline.xlsx": ESCAPES_EXPECTED}
 BAD = ("corrupt.docx", "truncated.xlsx", "not_office.pptx", "legacy.doc")
 
 
@@ -927,7 +935,7 @@ def test_intact_books_and_decks_pass_the_link_check(tmp_path):
     for row in (["kept"], [1], [2]):
         data.append(row)
     workbook.create_sheet("Empty")
-    chart = BarChart()  # openpyxl cannot read back a chartsheet without a chart
+    chart = BarChart()  # a chart tab with a chart; an empty one is tested below
     chart.add_data(Reference(data, min_col=1, min_row=1, max_row=3), titles_from_data=True)
     workbook.create_chartsheet("Chart").add_chart(chart)
     workbook.save(book)
@@ -990,3 +998,203 @@ def test_sheet_count_check_catches_a_missing_sheet_on_its_own(tmp_path, monkeypa
     assert list(loader.load(str(damaged))) == []
     (_, message), = loader.errors
     assert "the workbook declares 2 sheets but only 1 could be read" in message
+
+
+# -- ordinary files from other programs (H-176) ----------------------------------
+
+def test_pptx_line_break_inside_a_paragraph_keeps_the_words_apart(tmp_path):
+    # Shift+Enter in PowerPoint saves a line break (<a:br/>) inside one paragraph.
+    import pptx
+    path = tmp_path / "breaks.pptx"
+    deck = pptx.Presentation()
+    slide = deck.slides.add_slide(deck.slide_layouts[6])
+    slide.shapes.add_textbox(0, 0, 9, 9).text_frame.text = "North\vSouth"
+    slide = deck.slides.add_slide(deck.slide_layouts[1])
+    slide.shapes.title.text = "Plan"
+    slide.placeholders[1].text_frame.text = "first\vsecond"
+    deck.save(path)
+    doc, = list(LocalLoader().load(str(path)))
+    assert "NorthSouth" not in doc.content and "firstsecond" not in doc.content
+    assert "[Slide 1] North South [Slide 1]" in doc.content
+    assert "[Slide 2] first second [Slide 2]" in doc.content
+
+
+def _nested_docx(path, build):
+    import docx
+    document = docx.Document()
+    outer = document.add_table(rows=1, cols=2)
+    build(outer)
+    document.save(path)
+    doc, = list(LocalLoader().load(str(path)))
+    return doc
+
+
+def test_word_table_nested_in_a_cell_is_kept_in_place(tmp_path):
+    def build(outer):
+        cell = outer.cell(0, 0)
+        cell.paragraphs[0].text = "outer"
+        inner = cell.add_table(rows=2, cols=2)
+        inner.cell(0, 0).text, inner.cell(0, 1).text = "a", "b"
+        inner.cell(1, 0).text, inner.cell(1, 1).text = "c", "d"
+        cell.add_paragraph("after")
+        outer.cell(0, 1).text = "next"
+    doc = _nested_docx(tmp_path / "nested.docx", build)
+    assert doc.content == "Table 1:\nouter [table: a, b / c, d] after | next\n"
+    assert doc.metadata["tables"] == 1  # only top-level tables are counted
+
+
+def test_word_table_nested_two_levels_deep_is_kept(tmp_path):
+    def build(outer):
+        cell = outer.cell(0, 0)
+        cell.paragraphs[0].text = "outer"
+        middle = cell.add_table(rows=1, cols=1).cell(0, 0)
+        middle.paragraphs[0].text = "inner"
+        middle.add_table(rows=1, cols=1).cell(0, 0).text = "deepest"
+    doc = _nested_docx(tmp_path / "deep.docx", build)
+    assert "outer [table: inner [table: deepest]]" in doc.content
+
+
+def test_merged_cells_in_a_nested_word_table_are_written_once(tmp_path):
+    def build(outer):
+        inner = outer.cell(0, 0).add_table(rows=2, cols=2)
+        inner.cell(0, 0).merge(inner.cell(0, 1)).text = "wide"
+        inner.cell(1, 0).merge(inner.cell(1, 1)).text = "tall"
+    doc = _nested_docx(tmp_path / "merged.docx", build)
+    assert doc.content.count("wide") == 1
+    assert "[table: wide / tall]" in doc.content
+
+
+@pytest.mark.parametrize("extra", [None, "picture"])
+def test_slide_with_only_a_title_and_notes_is_cited_as_the_slide(tmp_path, extra):
+    import pptx
+    path = tmp_path / "profit.pptx"
+    deck = pptx.Presentation()
+    slide = deck.slides.add_slide(deck.slide_layouts[5])  # title only
+    slide.shapes.title.text = "Profit"
+    slide.notes_slide.notes_text_frame.text = "draft"
+    if extra == "picture":
+        image = tmp_path / "dot.png"
+        image.write_bytes(bytes.fromhex(
+            "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489"
+            "0000000d4944415478da63f8ffff3f0005fe02fea7d6a4500000000049454e44ae426082"))
+        slide.shapes.add_picture(str(image), 0, 0)
+    deck.save(path)
+    doc, = list(LocalLoader().load(str(path)))
+    assert doc.content == ("## Slide 1\n[Slide 1] Title: Profit [Slide 1]\n"
+                           "[Slide 1 notes] draft [Slide 1 notes]")
+    chunk, = RecursiveChunker().chunk(doc)
+    header = chunk.text.split("\n", 1)[0]
+    assert "[Slide 1]" in header and "[Slide 1 notes]" in header
+
+
+def test_slide_with_title_and_body_keeps_the_title_in_the_heading(tmp_path):
+    import pptx
+    path = tmp_path / "plain.pptx"
+    deck = pptx.Presentation()
+    slide = deck.slides.add_slide(deck.slide_layouts[1])
+    slide.shapes.title.text = "Plan"
+    slide.placeholders[1].text_frame.text = "body"
+    slide.notes_slide.notes_text_frame.text = "notes"
+    deck.save(path)
+    doc, = list(LocalLoader().load(str(path)))
+    assert doc.content == ("## Slide 1: Plan\n[Slide 1] body [Slide 1]\n"
+                           "[Slide 1 notes] notes [Slide 1 notes]")
+
+
+@pytest.mark.parametrize("name,part", [
+    ("xlsxwriter_shared.xlsx", "xl/sharedStrings.xml"),     # XlsxWriter default mode
+    ("xlsxwriter_inline.xlsx", "xl/worksheets/sheet1.xml"),  # constant_memory mode
+])
+def test_xlsxwriter_escapes_are_decoded_once(name, part):
+    # The fixtures hold the escaped strings XlsxWriter writes: a real CRLF as
+    # "_x000D_", and a literal "_x005F_", "_x000D_" or "_x0041_" with its underscore
+    # escaped as "_x005F_". Each is decoded exactly once.
+    import zipfile
+    with zipfile.ZipFile(_fixture(name)) as archive:
+        xml = archive.read(part).decode()
+    for escaped in ("North_x000D_", "A_x005F_x005F_B", "A_x005F_x000D_B", "SKU_x005F_x0041_"):
+        assert escaped in xml
+    assert _load_one(name).content == ESCAPES_EXPECTED
+
+
+def test_openpyxl_strings_are_read_as_saved_next_to_xlsxwriter(tmp_path):
+    # openpyxl does not escape when it writes, so a literal code it saved stays as
+    # typed; only "_x005F_" (an escaped underscore in any reader) and control-character
+    # escapes are decoded. Side by side with the XlsxWriter file above.
+    import openpyxl
+    path = tmp_path / "openpyxl.xlsx"
+    workbook = openpyxl.Workbook()
+    sheet = workbook.active
+    sheet.title = "Escapes"
+    sheet.append([f"C{i}" for i in range(1, 7)])
+    sheet.append(["North\r\nSouth", "A_x005F_B", "A_x000D_B", "SKU_x0041_", "plain_x_y", "tab\there"])
+    workbook.save(path)
+    doc, = list(LocalLoader().load(str(path)))
+    assert doc.content == ESCAPES_EXPECTED.replace("C2: A_x005F_B", "C2: A_B").replace(
+        "C3: A_x000D_B", "C3: A B")
+    assert "SKU_x0041_" in doc.content and "plain_x_y" in doc.content
+
+
+def test_shared_string_count_mismatch_is_a_named_error(tmp_path, monkeypatch):
+    import upii.ingestion.loader as loader_module
+    monkeypatch.setattr(loader_module, "_raw_shared_strings", lambda path: ["only one"])
+    loader = LocalLoader()
+    assert list(loader.load(_fixture("xlsxwriter_shared.xlsx"))) == []
+    (_, message), = loader.errors
+    assert "could not read the shared strings of sheet 'Escapes'" in message
+    assert "openpyxl found 12, the file lists 1" in message
+
+
+def _book_with_empty_chart_tab(path, between=False):
+    import openpyxl
+    workbook = openpyxl.Workbook()
+    workbook.active["A1"] = "Alice"
+    workbook.create_chartsheet("Chart")
+    if between:
+        workbook.create_sheet("Later")["A1"] = "Bob"
+    workbook.save(path)
+
+
+@pytest.mark.parametrize("between", [False, True])
+def test_empty_chart_tab_does_not_refuse_the_workbook(tmp_path, between):
+    path = tmp_path / "chart.xlsx"
+    _book_with_empty_chart_tab(path, between)
+    good = tmp_path / "good.xlsx"
+    _two_sheet_book(good)
+    loader = LocalLoader()
+    docs = {os.path.basename(d.path): d for d in loader.load(str(tmp_path))}
+    assert loader.errors == []
+    assert "[Sheet Sheet, row 1] Columns: Alice [Sheet Sheet, row 1]" in docs["chart.xlsx"].content
+    assert docs["chart.xlsx"].metadata["sheets"] == (["Sheet", "Later"] if between else ["Sheet"])
+    if between:
+        assert "[Sheet Later, row 1] Columns: Bob [Sheet Later, row 1]" in docs["chart.xlsx"].content
+    assert "good.xlsx" in docs
+
+
+def test_empty_chart_tab_that_still_cannot_be_read_gets_a_clear_message(tmp_path, monkeypatch):
+    # If the in-memory fix did not help, the error must say what to do.
+    import upii.ingestion.loader as loader_module
+    real = loader_module._with_empty_chart_rels
+    monkeypatch.setattr(loader_module, "_with_empty_chart_rels",
+                        lambda path: (path, real(path)[1]))
+    path = tmp_path / "chart.xlsx"
+    _book_with_empty_chart_tab(path)
+    loader = LocalLoader()
+    assert list(loader.load(str(path))) == []
+    (_, message), = loader.errors
+    assert "chart tab without a chart (xl/chartsheets/sheet1.xml)" in message
+    assert "delete that tab or add a chart to it in Excel" in message
+
+
+def test_rich_text_shared_strings_keep_every_run_but_not_phonetic_text(tmp_path):
+    # A cell with mixed formatting is saved as several runs in the shared strings
+    # table; the text of every run is kept, in order. Phonetic guide text (<rPh>) is
+    # not cell text and is left out, as openpyxl does.
+    path = tmp_path / "rich.xlsx"
+    _repack(_fixture("xlsxwriter_shared.xlsx"), path, _sub(
+        "xl/sharedStrings.xml", b"<si><t>C1</t></si>",
+        b'<si><r><rPr><b/></rPr><t>Bo</t></r><r><t xml:space="preserve">ld_x005F_x0041_</t></r>'
+        b'<rPh sb="0" eb="1"><t>PHONETIC</t></rPh></si>'))
+    doc, = list(LocalLoader().load(str(path)))
+    assert "Columns: Bold_x0041_ | C2 |" in doc.content
+    assert "PHONETIC" not in doc.content

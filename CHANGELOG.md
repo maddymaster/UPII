@@ -20,10 +20,17 @@ Versions remain `0.x` until signed installers ship as `v1.0.0`.
   with `pip install "upii[office]"` (python-docx, openpyxl, python-pptx; all local, no
   network).
   - `.docx`: paragraphs, headings (as Markdown headings) and tables, in document order.
+    A table nested in a table cell is kept in its cell as `[table: a, b / c, d]`.
   - `.xlsx`: every sheet, with its name, its header row and each row as `column: value`
     pairs. Formula cells give the value Excel last calculated, not the formula; a formula
-    that was never calculated reads as empty.
-  - `.pptx`: slide titles, text, tables and speaker notes.
+    that was never calculated reads as empty. The `_xHHHH_` escapes that Excel and
+    XlsxWriter write are decoded once: `_x005F_` (an escaped underscore) and control
+    characters such as the `_x000D_` of a Windows line break. Any other `_xHHHH_` is
+    kept as written. A chart tab without a chart no longer stops the workbook from
+    being read.
+  - `.pptx`: slide titles, text, tables and speaker notes. A line break inside a
+    paragraph (Shift+Enter) keeps the words on either side apart. A slide whose only
+    text is its title and speaker notes is cited as the slide as well as its notes.
   - Every chunk of a spreadsheet or slide deck starts with a line naming each location
     its text comes from, such as `[Sheet Budget, rows 2-5]` or `[Slide 3] [Slide 3 notes]`.
     A chunk retrieved on its own, including a short last chunk or one that ends inside
