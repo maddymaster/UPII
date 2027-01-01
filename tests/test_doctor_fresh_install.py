@@ -274,8 +274,7 @@ def test_warn_with_FAILSAFE_text_gives_pass():
 def test_model_hint_ollama_offline(mock_ollama):
     mock_ollama.list.return_value = {"models": []}
     doc = Doctor()
-    # Mock LLM path: check_model returns WARN with "offline" or "mock".
-    res = "WARN: Ollama offline (Using Mock LLM)"
+    res = "WARN: Ollama offline (no answer model)"
     assert remediation("model", res).startswith("Start Ollama")
 
 

@@ -80,7 +80,8 @@ def test_doctor_missing_db_is_ready(mock_exists):
 import io
 import json as _json
 
-from upii.analysis.llm import Answer, LocalLLM, Usage, estimate_tokens
+from upii.analysis.llm import Answer, LocalLLM, Usage
+from upii.core.errors import ModelUnavailableError
 from upii.core.config import config as _config
 from upii.core.types import Chunk, RankedChunk
 
@@ -148,21 +149,20 @@ def test_gemini_without_usage_metadata_is_estimated(monkeypatch):
     assert (usage.input_tokens, usage.output_tokens, usage.estimated) == (100, 2, True)
 
 
-def test_mock_mode_is_estimated(monkeypatch):
+def test_no_model_gives_no_text_and_no_usage(monkeypatch):
     monkeypatch.setattr(_config, "llm_provider", "local")
     monkeypatch.setattr("upii.analysis.llm.ollama.list", lambda: (_ for _ in ()).throw(ConnectionError()))
-    llm = LocalLLM()
-    text, usage = llm._generate_with_usage(_PROMPT)
-    assert usage.model == "mock" and usage.estimated is True
-    assert usage.input_tokens == 100 and usage.output_tokens == estimate_tokens(text)
+    with pytest.raises(ModelUnavailableError):
+        LocalLLM()._generate_with_usage(_PROMPT)
 
 
-def test_drop_to_mock_mid_call_reports_mock(monkeypatch):
+def test_model_lost_mid_call_gives_no_text_and_no_usage(monkeypatch):
     llm = _local_llm(monkeypatch)
     monkeypatch.setattr("upii.analysis.llm.ollama.generate",
                         lambda **_: (_ for _ in ()).throw(RuntimeError("down")))
-    _, usage = llm._generate_with_usage(_PROMPT)
-    assert usage.model == "mock" and usage.estimated is True
+    with pytest.raises(ModelUnavailableError):
+        llm._generate_with_usage(_PROMPT)
+    assert llm.model_info()["provider"] == "mock"
 
 
 def test_generate_still_returns_text(monkeypatch):

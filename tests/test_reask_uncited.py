@@ -12,6 +12,7 @@ from upii.analysis import llm as llm_mod
 from upii.analysis.llm import NOT_FOUND_MESSAGE, LocalLLM, Usage
 from upii.cli import UNCITED_LABEL, app
 from upii.core.config import config as _config
+from upii.core.errors import ModelUnavailableError
 from upii.core.types import RankedChunk
 
 UNCITED = "$20k is budgeted for team offsites."
@@ -87,6 +88,28 @@ def test_second_answer_with_out_of_range_citation_is_rejected(monkeypatch):
     assert a.found and a.cited == [] and a.text == UNCITED
 
 
+@pytest.mark.parametrize("second,shown", [
+    ("Second [1] [1000]", "Second [1]"),
+    ("Second [1] [2026]", "Second [1]"),
+    ("Second [1] [0002]", "Second [1]"),
+    ("Second [1] [ 2 ]", "Second [1]"),
+    ("Second [1] [0000]", "Second [1]"),
+    ("Second [1] [2, 1000]", "Second [1]"),
+    ("Second [1] [000000001000]", "Second [1]"),
+    ("Second [1] [2]", UNCITED),
+    ("Second [1, 1]", UNCITED),
+    ("Second [0001]", UNCITED),
+    ("NOT FOUND [1, 1000]", NOT_FOUND_MESSAGE),
+])
+def test_which_answer_is_shown_after_a_second_request(monkeypatch, second, shown):
+    # Only plain numbers of up to three digits decide, as they did before lists were read.
+    llm = _llm(monkeypatch, (UNCITED, _usage(100, 10, 1000)), (second, _usage(120, 12, 1500)))
+    a = llm.answer("q", _chunks(1))
+    assert a.text == shown
+    assert a.cited == ([1] if shown == "Second [1]" else [])
+    assert a.found is (shown != NOT_FOUND_MESSAGE)
+
+
 def test_second_answer_not_found_is_not_found(monkeypatch):
     # T-063 (human decision 2026-12-11): the re-ask's NOT_FOUND token is an abstention.
     # Under T-062 this fell back to the first answer (found, uncited).
@@ -143,11 +166,21 @@ def test_prompts_carry_the_stricter_not_found_line(monkeypatch, which):
     assert "your whole reply must be exactly NOT_FOUND: no explanation, no apology" in prompt
 
 
-def test_mock_mode_is_not_reasked(monkeypatch):
-    llm = _llm(monkeypatch, ("This is a simulated AI response (Ollama not connected).", _usage(100, 10, 0, True)))
-    llm.is_mock = True
-    a = llm.answer("q", _chunks())
-    assert len(llm.prompts) == 1 and a.reask is None and a.cited == []
+def test_model_lost_at_the_reask_is_an_error(monkeypatch):
+    monkeypatch.setattr(_config, "llm_provider", "local")
+    monkeypatch.setattr("upii.analysis.llm.ollama.list", lambda: {"models": []})
+    replies = [{"response": UNCITED, "prompt_eval_count": 100, "eval_count": 10}]
+
+    def generate(**_):
+        if not replies:
+            raise RuntimeError("model unloaded")
+        return replies.pop()
+
+    monkeypatch.setattr("upii.analysis.llm.ollama.generate", generate)
+    llm = LocalLLM()
+    with pytest.raises(ModelUnavailableError):
+        llm.answer("q", _chunks())
+    assert replies == []  # the first call did answer
 
 
 @pytest.mark.parametrize("reply", ["Gemini API Error: 403 API key expired", "Connection Failed: timed out",

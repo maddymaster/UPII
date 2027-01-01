@@ -33,7 +33,7 @@ _HINTS: dict[str, str] = {
     "disk": "Free space on the drive that holds the memory folder.",
     "model": (
         "Start Ollama (`ollama serve`), or install it from ollama.com. "
-        "Until then answers use the built-in mock model."
+        "Until then `upii ask` gives no answer; `--no-answer` still shows the passages."
     ),
     "embedding": (
         "Online, with HF_HUB_OFFLINE unset, run `upii ingest <folder>` once. "
@@ -57,7 +57,7 @@ def remediation(name: str, result: str) -> str:
     if name == "model":
         if "remote" in result.lower() or "gemini" in result.lower():
             return "Check llm_provider and GEMINI_API_KEY, or set llm_provider: local."
-        if "connection error" in result.lower() or "ollama offline" in result.lower() or "mock" in result.lower():
+        if "connection error" in result.lower() or "ollama offline" in result.lower():
             return _HINTS["model"]
         return f"Run `ollama pull {config.llm_model}`, or set llm_model in .upii_config.yaml."
     if name == "embedding":
@@ -145,7 +145,7 @@ class Doctor:
 
     def check_model(self) -> str:
         try:
-            # Check for mock fallback in LocalLLM
+            # LocalLLM probes Ollama when it is created
             from upii.analysis.llm import LocalLLM
             from upii.core.errors import ModelError
             try:
@@ -158,7 +158,7 @@ class Doctor:
                     return f"OK (remote: {llm.gemini_model})"
                 return f"OK (remote: {llm.gemini_model}, llm_provider=remote)"
             if llm.is_mock:
-                return "WARN: Ollama offline (Using Mock LLM)"
+                return "WARN: Ollama offline (no answer model)"
 
             # Verify we can talk to Ollama.
             # Older ollama clients return a plain dict with 'models' -> [{'name': ...}].

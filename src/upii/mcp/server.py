@@ -76,12 +76,16 @@ def build_server(service: Optional[MCPService] = None, mcp_config: Optional[MCPC
     if cfg.tools.get("upii_ask"):
 
         @mcp.tool(name="upii_ask")
-        def upii_ask(question: str) -> dict:
+        def upii_ask(question: str, min_similarity: Optional[float] = None) -> dict:
             """Answer a question from local memory using the on-device reasoning
-            path (Ollama/mock). Returns an attributed answer plus the cited chunk
-            list. Read-only."""
+            path (Ollama). Returns an attributed answer, cited chunk list,
+            and ``verification``: whether the cited sources matched, which compares
+            words and does not prove a claim. If no model replies, ``found`` is
+            false and the answer says how to start one. Optional ``min_similarity``
+            overrides the retrieval-confidence abstention threshold (0.0-1.0).
+            Read-only."""
             try:
-                return svc.ask(question)
+                return svc.ask(question, min_similarity=min_similarity)
             except ToolDisabledError as e:
                 raise _mcp_error(e)
 

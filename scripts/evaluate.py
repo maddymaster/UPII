@@ -43,13 +43,15 @@ def run_eval():
     llm_online = True
     try:
         from upii.analysis.diagnostics import Doctor
-        if "FAIL" in Doctor().check_model():
+        if not Doctor().check_model().startswith("OK"):
              llm_online = False
-             print("[WARN] Ollama offline. Mocking LLM answers for retrieval verify.")
-    except:
+    except Exception:
         llm_online = False
+    if not llm_online:
+        print("[WARN] No answer model. Checking retrieval only: the top passage is scored, not an answer.")
 
     score = 0
+    skipped = 0
     
     for item in EVAL_SET:
         q = item["question"]
@@ -61,16 +63,14 @@ def run_eval():
         
         if llm_online:
             answer = llm.answer_with_citations(q, results)
+            print(f"A: {answer}")
         else:
-            # Mock answer based on retrieval content to simulate "perfect" LLM
-            # This proves the harness logic works if Retrieval works
-            if results and any(k.lower() in results[0].text.lower() for k in item["expected_keywords"]):
-                 # If top result has keyword, simulate success
-                 answer = f"Simulated Answer: contain {item['expected_keywords'][0]}"
-            else:
-                 answer = "I don't know"
-        
-        print(f"A: {answer}")
+            if item["expected_source"] == "N/A":
+                print("[SKIP] Needs an answer model.")
+                skipped += 1
+                continue
+            answer = results[0].text if results else ""
+            print(f"Top passage: {answer[:200]}")
         
         # Scoring Logic
         passed = False
@@ -93,7 +93,7 @@ def run_eval():
         else:
             print(f"[FAIL] Expected {item['expected_keywords']}")
 
-    print(f"\nFinal Score: {score}/{len(EVAL_SET)}")
+    print(f"\nFinal Score: {score}/{len(EVAL_SET) - skipped}")
 
 if __name__ == "__main__":
     run_eval()

@@ -10,7 +10,7 @@ as three **read-only** tools:
 | Tool | What it does |
 |---|---|
 | `upii_search` | Ranked chunks for a query — text, `chunk_id`, `doc_path`, `source`, fused score, and a semantic/temporal/relational breakdown. |
-| `upii_ask` | A finished, attributed answer with its cited chunks, via the on-device reasoning path (Ollama, or a deterministic mock if Ollama isn't running). |
+| `upii_ask` | A finished, attributed answer with its cited chunks, via the on-device reasoning path (Ollama). If no model replies, `found` is false and the answer says how to start one. |
 | `upii_list_sources` | The sources currently visible to the client, with document/chunk counts and last-updated times. |
 
 It runs on **stdio** (no ports, no network), in-process against your existing
@@ -24,10 +24,9 @@ Before setting up the MCP server, make sure your answer model is available local
   `llm_model` in your `.upii_config.yaml` to a model that **is already pulled**
   (e.g. `qwen3.8:27b`).
 - If Ollama is not running, or the configured model does not exist in the local
-  library, `upii_ask` silently falls back to a deterministic mock answer with
-  `model.provider == "mock"` and empty citations. Verify your answers before
-  trusting them: check the `model.provider` field in the tool result — if it says
-  `"mock"`, the server could not reach an LLM and used the built-in fallback.
+  library, `upii_ask` returns no answer: `found` is `false`, `citations` is empty,
+  `model.provider` is `"mock"` (no model replied), and the `answer` text says what to
+  start or install. `upii_search` works without a model.
 
 ## 1. Install
 

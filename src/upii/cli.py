@@ -67,6 +67,38 @@ def format_usage(usage) -> Optional[str]:
     return line + " (estimated)" if usage.estimated else line
 
 
+MATCH_NOTE = "This compares words and does not prove a claim."
+
+
+def format_verification(verification) -> Optional[str]:
+    """One line on whether the answer's sentences match their cited sources, or None."""
+    if verification is None:
+        return None
+    if isinstance(verification, dict):
+        verified = verification.get("verified")
+        sentences = verification.get("sentences") or []
+        supported = sum(1 for s in sentences if s.get("supported"))
+        stripped = verification.get("stripped_citations") or []
+        uncited = verification.get("uncited_count", 0)
+    else:
+        verified = getattr(verification, "verified", None)
+        sentences = getattr(verification, "sentences", None) or []
+        supported = sum(1 for s in sentences if getattr(s, "supported", False))
+        stripped = getattr(verification, "stripped_citations", None) or []
+        uncited = getattr(verification, "uncited_count", 0)
+    if verified is None:
+        return None
+    if not sentences:
+        return None if verified else f"Sources not matched (no sentence to check). {MATCH_NOTE}"
+    parts = [f"{supported}/{len(sentences)} sentences"]
+    if uncited:
+        parts.append(f"{uncited} uncited")
+    if stripped:
+        parts.append(f"stripped invalid citations {stripped}")
+    status = "Sources matched" if verified else "Sources not matched"
+    return f"{status} (" + "; ".join(parts) + f"). {MATCH_NOTE}"
+
+
 def display_answer(text) -> str:
     """Answer text as shown to a person: Markdown bold markers removed ("**x**" -> "x").
 
@@ -270,7 +302,13 @@ class _ServerUnavailable(Exception):
     """The running server could not answer; ask falls back to in-process."""
 
 
-def _ask_via_server(base: str, question: str, no_answer: bool) -> None:
+def _print_no_model(reason: str) -> None:
+    """No model replied: say so, and never print anything that could pass for an answer."""
+    console.print(f"\n[red]No answer: {escape(reason)}[/red]")
+    console.print("[dim]To see the matching passages without a model, add --no-answer.[/dim]")
+
+
+def _ask_via_server(base: str, question: str, no_answer: bool, min_similarity: Optional[float] = None) -> None:
     """Ask the running server and print exactly what the in-process path prints.
 
     Raises _ServerUnavailable when it cannot answer (nothing has been printed then)."""
@@ -281,14 +319,17 @@ def _ask_via_server(base: str, question: str, no_answer: bool) -> None:
             status, data = _http_json("POST", base + "/ask", body, ASK_TIMEOUT_S)
         except Exception as e:
             raise _ServerUnavailable(str(e))
-        if status == 500 and isinstance(data, dict) and data.get("error") == "generation_failed":
+        if isinstance(data, dict) and (status, data.get("error")) in (
+                (500, "generation_failed"), (503, "local_model_unavailable")):
             return status, data
         if status != 200 or not isinstance(data, dict):
             raise _ServerUnavailable(f"HTTP {status}")
         return status, data
 
+    extra = {"min_similarity": min_similarity} if min_similarity is not None else {}
+    eff_min_sim = config.rag_min_similarity if min_similarity is None else min_similarity
     if no_answer:
-        _, data = post({"question": question, "no_answer": True, "local_only": False})
+        _, data = post({"question": question, "no_answer": True, "local_only": False, **extra})
         sources = data.get("sources") or []
         if not sources:
             console.print("\n[yellow]No relevant context found.[/yellow]")
@@ -300,16 +341,20 @@ def _ask_via_server(base: str, question: str, no_answer: bool) -> None:
         return
 
     with console.status("[bold green]Thinking...[/bold green]"):
-        status, data = post({"question": question, "no_answer": False, "local_only": False})
+        status, data = post({"question": question, "no_answer": False, "local_only": False, **extra})
     if status == 500:
         detail = data.get("detail", "")
         console.print(f"[red]Generation failed: {escape(detail)}[/red]")
         return
+    if status == 503:
+        _print_no_model("The running server has no answer model. Start Ollama (`ollama serve`) "
+                        "and check that the model is installed (`ollama list`).")
+        raise typer.Exit(code=1)
     model = data.get("model")
     if not data.get("found") and model is None:
         # No passage reached the threshold: the server called no model.
         console.print(f"\n[yellow]Not found in your memory[/yellow] [dim](no passage reached "
-                      f"rag_min_similarity {config.rag_min_similarity:.2f}; no model was called)[/dim]")
+                      f"rag_min_similarity {eff_min_sim:.2f}; no model was called)[/dim]")
         return
 
     console.print("\n[bold]Answer:[/bold]")
@@ -321,6 +366,10 @@ def _ask_via_server(base: str, question: str, no_answer: bool) -> None:
     usage_line = format_usage(SimpleNamespace(**usage)) if isinstance(usage, dict) else None
     if usage_line:
         console.print(f"[dim]{usage_line}[/dim]")
+    if data.get("found"):
+        ver_line = format_verification(data.get("verification"))
+        if ver_line:
+            console.print(f"[dim]{ver_line}[/dim]")
 
     sources = data.get("sources") or []
     if data.get("found") and sources:
@@ -332,7 +381,7 @@ def _ask_via_server(base: str, question: str, no_answer: bool) -> None:
         # Answered without citing: show the passage retrieval ranked first, as in-process
         # does. The same retrieval with no_answer gives the same ranking.
         try:
-            _, ctx = post({"question": question, "no_answer": True, "local_only": False})
+            _, ctx = post({"question": question, "no_answer": True, "local_only": False, **extra})
         except _ServerUnavailable:
             return
         ranked = ctx.get("sources") or []
@@ -697,6 +746,10 @@ def ask(
     w_semantic: Optional[float] = typer.Option(None, "--w-semantic", help="Override semantic fusion weight"),
     w_temporal: Optional[float] = typer.Option(None, "--w-temporal", help="Override temporal fusion weight"),
     w_relational: Optional[float] = typer.Option(None, "--w-relational", help="Override relational fusion weight"),
+    min_similarity: Optional[float] = typer.Option(
+        None, "--min-similarity", min=0.0, max=1.0,
+        help="Override minimum retrieval similarity threshold for abstention (0.0-1.0)",
+    ),
 ):
     """Ask a question using local context (v2 semantic+temporal+relational fusion)."""
     if not os.path.exists(config.db_path):
@@ -713,13 +766,14 @@ def ask(
         if base:
             console.print(f"[dim]{REUSE_LINE} (port {base.rsplit(':', 1)[-1]}, this memory folder).[/dim]")
             try:
-                _ask_via_server(base, question, no_answer)
+                _ask_via_server(base, question, no_answer, min_similarity=min_similarity)
                 return
             except _ServerUnavailable:
                 console.print(f"[dim]{REUSE_FAILED_LINE}[/dim]")
 
     from upii.analysis.search import SearchEngine
     from upii.analysis.llm import LocalLLM
+    from upii.core.errors import ModelUnavailableError
     from upii.core.types import RankedChunk
 
     # Per-call weight overrides (None -> fall back to config).
@@ -729,9 +783,10 @@ def ask(
     # 1. Retrieval
     search_engine = SearchEngine()
     try:
-        # Only chunks at or above rag_min_similarity reach the answer; none -> not found.
+        # Only chunks at or above min_similarity reach the answer; none -> not found.
+        eff_min_sim = config.rag_min_similarity if min_similarity is None else min_similarity
         results = search_engine.search(question, limit=config.rag_max_chunks, weights=weights,
-                                       min_similarity=config.rag_min_similarity)
+                                       min_similarity=eff_min_sim)
 
         if debug:
             _print_fusion_debug(results, weights)
@@ -757,7 +812,7 @@ def ask(
     if not results:
         # Nothing relevant enough: say so instead of asking the model to improvise.
         console.print(f"\n[yellow]Not found in your memory[/yellow] [dim](no passage reached "
-                      f"rag_min_similarity {config.rag_min_similarity:.2f}; no model was called)[/dim]")
+                      f"rag_min_similarity {eff_min_sim:.2f}; no model was called)[/dim]")
         return
 
     # 2. Generation
@@ -772,6 +827,10 @@ def ask(
         usage_line = format_usage(getattr(answer, "usage", None))
         if usage_line:
             console.print(f"[dim]{usage_line}[/dim]")
+        if answer.found:
+            ver_line = format_verification(getattr(answer, "verification", None))
+            if ver_line:
+                console.print(f"[dim]{ver_line}[/dim]")
 
         # Only the sources the answer actually cites; none for a not-found answer.
         if answer.found and answer.cited:
@@ -790,6 +849,9 @@ def ask(
             console.print(f"{escape(_source_label(r, paths))}")
             console.print(f"    [dim]{escape(_excerpt(r.text))}[/dim]")
 
+    except ModelUnavailableError as e:
+        _print_no_model(str(e))
+        raise typer.Exit(code=1)
     except Exception as e:
         console.print(f"[red]Generation failed: {e}[/red]")
 
@@ -1263,7 +1325,7 @@ def write(
         console.print("[dim]No self-authored style examples found; using a neutral tone.[/dim]")
 
     # 3. Compose with LLM
-    from upii.core.errors import ModelError
+    from upii.core.errors import ModelError, ModelUnavailableError
     try:
         llm = LocalLLM()
     except ModelError as e:
@@ -1297,10 +1359,13 @@ def write(
     Draft:
     """
 
-    with console.status("[bold green]Composing...[/bold green]"):
-        draft = llm.generate(prompt)
-
-    draft = _postprocess_draft(draft, target, user, llm)
+    try:
+        with console.status("[bold green]Composing...[/bold green]"):
+            draft = llm.generate(prompt)
+        draft = _postprocess_draft(draft, target, user, llm)
+    except ModelUnavailableError as e:
+        console.print(f"[red]No draft: {escape(str(e))}[/red]")
+        raise typer.Exit(code=1)
     console.print(Panel(draft, title=f"Generated Draft ({target})", border_style="green",
                         subtitle=f"Answered by: {llm.model_label()}"))
 

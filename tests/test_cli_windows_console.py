@@ -18,7 +18,7 @@ def test_doctor_output_with_hints_encodes_on_windows_console():
     checks = {"sqlite": "READY: empty memory, created on first ingest",
               "vector_db": "READY: no vectors yet, created on first ingest",
               "disk": "OK (24 GB free)",
-              "model": "WARN: Ollama offline (Using Mock LLM)",
+              "model": "WARN: Ollama offline (no answer model)",
               "embedding": "WARN: embedding model all-MiniLM-L6-v2 is not cached; the first ingest downloads it (needs internet)",
               "ingestion": "FAIL: database is unreadable or corrupt (upii.db): file is not a database"}
     with patch.object(Doctor, "check_all", return_value=checks):

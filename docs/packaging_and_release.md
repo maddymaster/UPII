@@ -24,7 +24,7 @@ binary per platform.
 | **Python 3.10, 3.11 or 3.12** | Only needed for Method A and for *building* a Method-B binary. End users of a prebuilt binary don't need Python. |
 | **~1.5 GB disk** | The embedding model + dependencies (PyTorch). |
 | **Embedding model** | `all-MiniLM-L6-v2` (~90 MB) auto-downloads on first ingest/search. One-time, then fully offline. |
-| **Ollama** *(optional)* | Only for local LLM reasoning (`ask`, `write`). Install from <https://ollama.com> and pull a model. Without it, retrieval still works and reasoning falls back to a mock or an optional remote model. |
+| **Ollama** *(optional)* | Only for local LLM reasoning (`ask`, `write`). Install from <https://ollama.com> and pull a model. Without it, retrieval still works and `ask` and `write` say that no model is available, unless Gemini is set as the provider. |
 
 ---
 

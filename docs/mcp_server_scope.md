@@ -15,7 +15,7 @@
 | Tool | Input | Output | Notes |
 |---|---|---|---|
 | `upii_search` | `query: str`, `k: int = 8`, `since: date?`, `source: str?` | ranked chunks: text, `chunk_id`, `doc_path`, `score`, signal breakdown (semantic/temporal/relational) | Read-only. The workhorse — most clients will synthesize their own answer from these. |
-| `upii_ask` | `question: str` | attributed answer + cited chunk list | Uses the local reasoning path (Ollama/mock). Lets weak clients get a finished answer. |
+| `upii_ask` | `question: str` | attributed answer + cited chunk list | Uses the local reasoning path (Ollama); returns `found: false` when no model replies. Lets weak clients get a finished answer. |
 | `upii_list_sources` | — | enabled sources with doc/chunk counts and last-updated | Transparency: shows the client (and user) exactly what memory is visible. |
 
 Deliberately **not** in v1: ingestion or deletion tools (`upii_ingest`, `upii_forget`). Write access via an agent is a consent minefield; ship read-only first.

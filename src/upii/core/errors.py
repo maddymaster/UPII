@@ -13,3 +13,10 @@ class StorageError(UPIIError):
 class ModelError(UPIIError):
     """Raised when local inference fails."""
     pass
+
+class ModelUnavailableError(ModelError):
+    """Raised when no answer model replies: Ollama is not running, or the model is not installed.
+
+    The message says what to do. Nothing stands in for the missing answer.
+    """
+    pass

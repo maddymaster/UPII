@@ -169,20 +169,25 @@ class MCPService:
         self._log("upii_search", query, [r["chunk_id"] for r in results])
         return results
 
-    def ask(self, question: str) -> Dict:
+    def ask(self, question: str, min_similarity: Optional[float] = None) -> Dict:
         self._require("upii_ask")
         cap = max(1, int(self.cfg.max_chunks_per_call))
         limit = min(core_config.rag_max_chunks, cap)
+        eff_min_sim = core_config.rag_min_similarity if min_similarity is None else float(min_similarity)
+        if min_similarity is not None and not 0.0 <= eff_min_sim <= 1.0:
+            raise ValueError("min_similarity must be between 0.0 and 1.0")
         raw = self.search_engine.search(question, limit=limit + cap,
-                                        min_similarity=core_config.rag_min_similarity)
+                                        min_similarity=eff_min_sim)
         results = self._enrich_and_filter(raw)[:limit]
         if not results:
             # Nothing relevant enough (or nothing consented): no model call, no citations.
             from upii.analysis.llm import NOT_FOUND_MESSAGE
+            from upii.analysis.verification import verify_answer
 
             self._log("upii_ask", question, [])
             return {"answer": NOT_FOUND_MESSAGE, "found": False, "model": None, "citations": [],
-                    "usage": None}
+                    "usage": None,
+                    "verification": verify_answer(NOT_FOUND_MESSAGE, [], found=False, cited=[]).to_dict()}
         # Rebuild lightweight Chunk-likes for the LLM from the consented chunks
         # only — the model never sees a non-exposed source.
         from upii.core.types import Chunk
@@ -197,19 +202,26 @@ class MCPService:
             )
             for r in results
         ]
-        answer = self.llm.answer(question, chunks)
+        from upii.core.errors import ModelUnavailableError
+
+        try:
+            answer = self.llm.answer(question, chunks)
+        except ModelUnavailableError:
+            answer = None
         self._log("upii_ask", question, [r["chunk_id"] for r in results])
-        # Detect mock fallback: model unavailable but chunks existed.
+        # Passages were found but no model replied: say so, never answer in its place.
         mock_info = self.llm.model_info()
-        if mock_info and mock_info.get("provider") == "mock":
+        if answer is None or (mock_info and mock_info.get("provider") == "mock"):
             return {
                 "answer": f"The configured model could not be reached. Check that Ollama is running locally and the model '{getattr(self.llm, 'model', 'unknown')}' is pulled (try `ollama pull {getattr(self.llm, 'model', 'unknown')}`).",
                 "found": False,
                 "model": mock_info,
                 "citations": [],
                 "usage": None,
+                "verification": None,
             }
         cited = [results[n - 1] for n in answer.cited] if answer.found else []
+        verification = answer.verification.to_dict() if getattr(answer, "verification", None) is not None else None
         return {
             "answer": answer.text,
             "found": answer.found,
@@ -221,6 +233,7 @@ class MCPService:
             ],
             # Tokens and latency of the model call (counts only, no text).
             "usage": answer.usage.to_dict() if answer.usage is not None else None,
+            "verification": verification,
         }
 
     def list_sources(self) -> List[Dict]:
