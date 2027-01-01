@@ -14,6 +14,59 @@ Versions remain `0.x` until signed installers ship as `v1.0.0`.
 
 ## [Unreleased]
 
+### Added
+
+- Ingest Word, Excel and PowerPoint files (`.docx`, `.xlsx`, `.pptx`). Install the parsers
+  with `pip install "upii[office]"` (python-docx, openpyxl, python-pptx; all local, no
+  network).
+  - `.docx`: paragraphs, headings (as Markdown headings) and tables, in document order.
+    A table nested in a table cell is kept in its cell as `[table: a, b / c, d]`.
+  - `.xlsx`: every sheet, with its name, its header row and each row as `column: value`
+    pairs. Formula cells give the value Excel last calculated, not the formula; a formula
+    that was never calculated reads as empty. The `_xHHHH_` escapes that Excel and
+    XlsxWriter write are decoded once, in each formatted part of a cell on its own and
+    in a formula's saved text result as one part:
+    only `_x005F_` (an escaped underscore), `_x0009_` (tab), `_x000A_` and `_x000D_`
+    (line breaks). Every other `_xHHHH_` is kept as written, and a cell that decoding
+    would leave empty keeps its saved text. Known limits, which come from the file and
+    not from UPII: openpyxl saves a typed code such as `A_x000D_B` without marking it,
+    exactly like a line break, so it reads as "A B"; a formula's saved text result
+    written by XlsxWriter 3.3.7 or older is not marked either and reads the same way.
+    XlsxWriter escapes the text of a formatted (rich text) cell twice, so a line break
+    or a code inside such a cell can show as a code, for example `North_x000D_ South`.
+    A chart tab without a chart no longer stops the workbook from being read.
+  - `.pptx`: slide titles, text, tables and speaker notes. A line break inside a
+    paragraph (Shift+Enter) keeps the words on either side apart. A slide whose only
+    text is its title and speaker notes is cited as the slide as well as its notes.
+  - Every chunk of a spreadsheet or slide deck starts with a line naming each location
+    its text comes from, such as `[Sheet Budget, rows 2-5]` or `[Slide 3] [Slide 3 notes]`.
+    A chunk retrieved on its own, including a short last chunk or one that ends inside
+    the next row or slide, is cited with the right sheet and row or slide. Each row and
+    slide line also carries its location tag at both ends, and lines longer than half a
+    chunk are split (between cells first), so the text itself names every full chunk's
+    location. Other files are chunked exactly as before.
+  - Sheet names are kept exactly in the stored text, so `A  B` and `A B` stay different.
+    Empty sheets and empty slides add no text. Word files are cited by file name (they
+    have no fixed page numbers); a vertically merged Word table cell is written once.
+  - Every row and column of a sheet is read, even when the sheet's `<dimension>` element
+    gives a smaller range.
+- A corrupt, truncated or non-Office file with an Office extension, a password-protected
+  Office file, and a legacy, macro-enabled or binary Office file (`.doc`, `.xls`, `.ppt`,
+  `.docm`, `.xlsm`, `.pptm`, `.xlsb`) now gets a per-file message on the console naming
+  the problem instead of being skipped silently. The rest of the folder still ingests.
+  `LocalLoader.errors` lists these files. Office lock files (`~$name.docx`) are skipped.
+- A damaged `.xlsx` or `.pptx` is rejected with a per-file message naming the sheet or
+  slide, instead of being ingested with data lost or cited under the wrong name. Every
+  link from the workbook to a sheet, from the presentation to a slide and from a slide
+  to its speaker notes must lead to a part that exists in the file, is of the right
+  kind, holds XML the parser can read and is not linked twice. A link to a speaker
+  notes page must be labelled as a notes link, a notes page that links back to a slide
+  must link back to its own slide, and no two sheets may share a name. Nothing from a
+  rejected file is indexed. A file saved in the Strict Open XML format, which upii
+  cannot read, is refused with a message saying so.
+- A `location_tags` key in a Markdown or text file's front matter no longer changes how
+  the file is chunked; only Office extraction turns on the location header.
+
 ### Changed
 
 - Licence: UPII is now under AGPL-3.0, with a commercial licence available from DataFrontier.
