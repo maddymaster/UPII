@@ -87,8 +87,17 @@ ESCAPES_EXPECTED = (
     "[Sheet Escapes, row 2] C1: North South | C2: A_x005F_B | C3: A_x000D_B | "
     "C4: SKU_x0041_ | C5: plain_x_y | C6: tab here [Sheet Escapes, row 2]")
 
+# Column B copies column A with text formulas whose saved results XlsxWriter escaped
+# (make_fixtures.py); see H-183 tests below.
+FORMULAS_EXPECTED = "## Sheet: Formulas\n" + "\n".join(
+    f"[Sheet Formulas, row {i}] {text} [Sheet Formulas, row {i}]" for i, text in enumerate(
+        ["Columns: Source | Copy"] + [f"Source: {v} | Copy: {v}" for v in (
+            "North South", "A_x005F_B", "A_x000D_B", "SKU_x0041_", "_x000D_")], 1))
+
 GOOD = {"sample.docx": EXPECTED_DOCX, "sample.xlsx": EXPECTED_XLSX, "sample.pptx": EXPECTED_PPTX,
-        "xlsxwriter_shared.xlsx": ESCAPES_EXPECTED, "xlsxwriter_inline.xlsx": ESCAPES_EXPECTED}
+        "xlsxwriter_shared.xlsx": ESCAPES_EXPECTED, "xlsxwriter_inline.xlsx": ESCAPES_EXPECTED,
+        "xlsxwriter_formula_shared.xlsx": FORMULAS_EXPECTED,
+        "xlsxwriter_formula_inline.xlsx": FORMULAS_EXPECTED}
 BAD = ("corrupt.docx", "truncated.xlsx", "not_office.pptx", "legacy.doc")
 
 
@@ -1287,15 +1296,39 @@ def test_decoding_never_empties_a_cell(tmp_path, mode, text):
         "Columns: " + " ".join(text.decode().split())
 
 
-def test_cached_formula_text_is_read_as_saved(tmp_path):
-    # A formula's cached text result (t="str") is not a shared or inline string and
-    # is not decoded.
+@pytest.mark.parametrize("name", ["xlsxwriter_formula_shared.xlsx", "xlsxwriter_formula_inline.xlsx"])
+def test_xlsxwriter_formula_text_results_are_decoded_once(name):
+    # H-183: XlsxWriter (3.3.8 and later, both modes) escapes a text formula's saved
+    # result like any cell string. Column B copies column A with =A<n>; each copy must
+    # read exactly like its source.
+    import zipfile
+    with zipfile.ZipFile(_fixture(name)) as archive:
+        xml = archive.read("xl/worksheets/sheet1.xml")
+    assert b'<c r="B3" t="str"><f>A3</f><v>A_x005F_x005F_B</v></c>' in xml
+    assert b"<v>North_x000D_\nSouth</v>" in xml
+    loader = LocalLoader()
+    doc, = list(loader.load(_fixture(name)))
+    assert loader.errors == []
+    expected = ["North South", "A_x005F_B", "A_x000D_B", "SKU_x0041_", "_x000D_"]
+    assert _sheet_rows(doc) == {1: "Columns: Source | Copy", **{
+        i: f"Source: {v} | Copy: {v}" for i, v in enumerate(expected, 2)}}
+
+
+@pytest.mark.parametrize("saved, expected", [
+    (b"A_x005F_x000D_B", "A_x000D_B"),   # decoded once, not twice
+    (b"A_x000D_B", "A B"),               # a code in a saved result is decoded
+    (b"_x000D_", "_x000D_"),             # decoding never empties the cell
+    (b"A_x0000_B", "A_x0000_B"),         # other codes are kept as written
+])
+def test_formula_text_result_is_decoded_as_one_part(tmp_path, saved, expected):
     path = tmp_path / "formula.xlsx"
     _repack(_fixture("xlsxwriter_shared.xlsx"), path, _sub(
         "xl/worksheets/sheet1.xml", b'<c r="A1" t="s"><v>0</v></c>',
-        b'<c r="A1" t="str"><f>"A_x000D_B"</f><v>A_x000D_B</v></c>'))
-    doc, = list(LocalLoader().load(str(path)))
-    assert _sheet_rows(doc)[1].startswith("Columns: A_x000D_B | C2")
+        b'<c r="A1" t="str"><f>"x"</f><v>' + saved + b"</v></c>"))
+    loader = LocalLoader()
+    doc, = list(loader.load(str(path)))
+    assert loader.errors == []
+    assert _sheet_rows(doc)[1].startswith(f"Columns: {expected} | C2")
 
 
 def test_inline_strings_without_cell_references_are_placed_like_openpyxl(tmp_path):

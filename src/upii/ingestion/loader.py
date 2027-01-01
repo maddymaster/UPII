@@ -758,12 +758,17 @@ def _shared_strings(path: str) -> list:
     return [_decode_parts(_string_parts(si)) for si in root.iter(f"{_SHEET_NS}si")]
 
 
-def _inline_strings(path: str, sheet_part: str) -> dict:
-    """The inline strings of one worksheet, decoded part by part, keyed by (row, column).
+def _sheet_strings(path: str, sheet_part: str) -> dict:
+    """The inline strings and text formula results of one worksheet, decoded, keyed by
+    (row, column).
 
-    openpyxl joins the parts of an inline string before the loader sees it, so the
-    sheet XML is read here. Rows and columns are numbered as openpyxl numbers them:
-    from the ``r`` attributes, or by counting when a file leaves them out.
+    openpyxl joins the parts of an inline string before the loader sees it, and returns
+    a text formula's saved result (``t="str"``) undecoded, so the sheet XML is read
+    here. An inline string is decoded part by part. A saved formula result has a single
+    part and is decoded once as one part; XlsxWriter escapes it like any cell string.
+    Both keep their saved text if decoding would empty them. Rows and columns are
+    numbered as openpyxl numbers them: from the ``r`` attributes, or by counting when a
+    file leaves them out.
     """
     import zipfile
     from xml.etree import ElementTree
@@ -787,10 +792,15 @@ def _inline_strings(path: str, sheet_part: str) -> dict:
                 else:
                     col_counter += 1
                     row = row_counter
-                if element.get("t") == "inlineStr":
+                kind = element.get("t")
+                if kind == "inlineStr":
                     node = element.find(f"{_SHEET_NS}is")
                     if node is not None:
                         found[(row, col_counter)] = _decode_parts(_string_parts(node))
+                elif kind == "str":
+                    node = element.find(f"{_SHEET_NS}v")
+                    if node is not None and node.text is not None:
+                        found[(row, col_counter)] = _decode_parts([node.text])
                 element.clear()
             elif name == f"{_SHEET_NS}row":
                 element.clear()
@@ -888,9 +898,9 @@ def _extract_xlsx(path: str):
             rows = []
             header = None
             row_number = 0
-            # Inline strings decoded part by part replace openpyxl's joined values.
-            # Cached formula results (t="str") are read as saved.
-            inline = _inline_strings(path, sheet._worksheet_path)
+            # Inline strings decoded part by part, and text formula results decoded
+            # as one part, replace openpyxl's values.
+            inline = _sheet_strings(path, sheet._worksheet_path)
             for row in sheet.iter_rows():
                 values = [inline.get((getattr(c, "row", None), getattr(c, "column", None)),
                                      getattr(c, "value", None)) for c in row]

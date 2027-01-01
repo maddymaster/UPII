@@ -232,6 +232,33 @@ def make_xlsxwriter(constant_memory: bool) -> bytes:
             return _normalise_zip(fh.read())
 
 
+# Text formula results that XlsxWriter saves with the same escapes as cell strings
+# (H-183). Column B copies column A with =A<n> and the saved result is the value.
+FORMULA_VALUES = ["North\r\nSouth", "A_x005F_B", "A_x000D_B", "SKU_x0041_", "_x000D_"]
+
+
+def make_xlsxwriter_formulas(constant_memory: bool) -> bytes:
+    """A one-sheet XlsxWriter workbook whose column B holds text formula results.
+
+    Needs XlsxWriter 3.3.8 or later: earlier versions save formula results unescaped.
+    """
+    import tempfile
+    import xlsxwriter
+
+    with tempfile.TemporaryDirectory() as folder:
+        path = os.path.join(folder, "book.xlsx")
+        workbook = xlsxwriter.Workbook(path, {"constant_memory": constant_memory})
+        workbook.set_properties({"author": "UPII tests", "created": FIXED})
+        sheet = workbook.add_worksheet("Formulas")
+        sheet.write_row(0, 0, ["Source", "Copy"])
+        for i, value in enumerate(FORMULA_VALUES, 1):
+            sheet.write_string(i, 0, value)
+            sheet.write_formula(i, 1, f"=A{i + 1}", None, value)
+        workbook.close()
+        with open(path, "rb") as fh:
+            return _normalise_zip(fh.read())
+
+
 def main() -> None:
     xlsx = make_xlsx()
     _write("sample.docx", make_docx())
@@ -243,6 +270,8 @@ def main() -> None:
     _write("legacy.doc", b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\x00" * 56)
     _write("xlsxwriter_shared.xlsx", make_xlsxwriter(constant_memory=False))
     _write("xlsxwriter_inline.xlsx", make_xlsxwriter(constant_memory=True))
+    _write("xlsxwriter_formula_shared.xlsx", make_xlsxwriter_formulas(constant_memory=False))
+    _write("xlsxwriter_formula_inline.xlsx", make_xlsxwriter_formulas(constant_memory=True))
 
 
 if __name__ == "__main__":

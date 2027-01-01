@@ -24,7 +24,8 @@ Versions remain `0.x` until signed installers ship as `v1.0.0`.
   - `.xlsx`: every sheet, with its name, its header row and each row as `column: value`
     pairs. Formula cells give the value Excel last calculated, not the formula; a formula
     that was never calculated reads as empty. The `_xHHHH_` escapes that Excel and
-    XlsxWriter write are decoded once, in each formatted part of a cell on its own:
+    XlsxWriter write are decoded once, in each formatted part of a cell on its own and
+    in a formula's saved text result as one part:
     only `_x005F_` (an escaped underscore), `_x0009_` (tab), `_x000A_` and `_x000D_`
     (line breaks). Every other `_xHHHH_` is kept as written, and a cell that decoding
     would leave empty keeps its saved text. Known limit: openpyxl saves a typed code
