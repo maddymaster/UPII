@@ -45,7 +45,11 @@ Versions remain `0.x` until signed installers ship as `v1.0.0`.
   slide, instead of being ingested with data lost or cited under the wrong name. Every
   link from the workbook to a sheet, from the presentation to a slide and from a slide
   to its speaker notes must lead to a part that exists in the file, is of the right
-  kind and is not linked twice. Nothing from a rejected file is indexed.
+  kind, holds XML the parser can read and is not linked twice. A link to a speaker
+  notes page must be labelled as a notes link, a notes page that links back to a slide
+  must link back to its own slide, and no two sheets may share a name. Nothing from a
+  rejected file is indexed. A file saved in the Strict Open XML format, which upii
+  cannot read, is refused with a message saying so.
 - A `location_tags` key in a Markdown or text file's front matter no longer changes how
   the file is chunked; only Office extraction turns on the location header.
 

@@ -444,16 +444,25 @@ def _local(tag: str) -> str:
     return tag.rsplit("}", 1)[-1]
 
 
+# Relationship types openpyxl and python-pptx follow all start with this; a link of any
+# other type (a look-alike or a Strict Open XML one) is not of a kind the parsers read.
+_REL_PREFIX = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/"
+_STRICT_REL_PREFIX = "http://purl.oclc.org/ooxml/officeDocument/relationships/"
+_SHEET_NS = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+_SLIDE_NS = "{http://schemas.openxmlformats.org/presentationml/2006/main}"
+
 # Kinds of part a link may lead to: the relationship type's last segment, the content
-# type listed for the part in [Content_Types].xml, and the part's top XML element.
+# type listed for the part in [Content_Types].xml, and the part's top XML element with
+# the namespace the parser reads (a part in any other namespace reads as empty).
 _PART_KINDS = {
     "worksheet": ("application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml",
-                  "worksheet"),
+                  _SHEET_NS + "worksheet"),
     "chartsheet": ("application/vnd.openxmlformats-officedocument.spreadsheetml.chartsheet+xml",
-                   "chartsheet"),
-    "slide": ("application/vnd.openxmlformats-officedocument.presentationml.slide+xml", "sld"),
+                   _SHEET_NS + "chartsheet"),
+    "slide": ("application/vnd.openxmlformats-officedocument.presentationml.slide+xml",
+              _SLIDE_NS + "sld"),
     "notesSlide": ("application/vnd.openxmlformats-officedocument.presentationml.notesSlide+xml",
-                   "notes"),
+                   _SLIDE_NS + "notes"),
 }
 _KIND_NAMES = {"worksheet": "worksheet", "chartsheet": "chartsheet", "slide": "slide",
                "notesSlide": "notes page"}
@@ -465,8 +474,10 @@ def _check_links(path: str, ext: str) -> int:
     For .xlsx that is the workbook's link to each sheet; for .pptx the presentation's
     link to each slide and each slide's link to its speaker notes. Every link must
     resolve, be of the right kind, point inside the file to a part that exists, is
-    listed with the right content type and holds the right XML, and no part may be
-    linked twice. openpyxl and python-pptx skip, repeat or empty such parts without
+    listed with the right content type and holds the right XML in the namespace the
+    parser reads, and no part may be linked twice. A link that leads to a notes page
+    must be labelled as a notes link, a notes page that links back to a slide must
+    link back to the slide that owns it, and no two sheets may share a name. openpyxl and python-pptx skip, repeat or empty such parts without
     a warning, so a damaged file would be indexed with data lost or cited under the
     wrong name. Raises IngestionError naming the sheet or slide; nothing from the
     file is indexed. Returns the number of sheets or slides declared.
@@ -498,7 +509,13 @@ def _check_links(path: str, ext: str) -> int:
                         target = target[1:]
                     else:
                         target = posixpath.normpath(posixpath.join(folder, target))
-                    links[rel.get("Id")] = (rel.get("Type", "").rsplit("/", 1)[-1], target)
+                    rel_type = rel.get("Type", "")
+                    # The kind is the type's last segment only for the exact types the
+                    # parsers follow; any other type keeps its full text, which matches
+                    # no kind.
+                    kind = (rel_type[len(_REL_PREFIX):]
+                            if rel_type.startswith(_REL_PREFIX) else rel_type)
+                    links[rel.get("Id")] = (kind, target)
             return links
 
         defaults, overrides = {}, {}
@@ -513,10 +530,23 @@ def _check_links(path: str, ext: str) -> int:
             try:
                 with archive.open(part) as source:
                     for _, element in ElementTree.iterparse(source, events=("start",)):
-                        return _local(element.tag)
+                        return element.tag
             except ElementTree.ParseError:
                 return None
             return None
+
+        def is_kind(part, kind):
+            content_type, root = _PART_KINDS[kind]
+            listed = overrides.get(part) or defaults.get(part.rsplit(".", 1)[-1].lower())
+            return listed == content_type and root_of(part) == root
+
+        def looks_like(part, kind):
+            """Whether a part is listed as, or holds the XML of, this kind of part."""
+            if part is None or part not in names:
+                return False
+            content_type, root = _PART_KINDS[kind]
+            listed = overrides.get(part) or defaults.get(part.rsplit(".", 1)[-1].lower())
+            return listed == content_type or _local(root_of(part) or "") == _local(root)
 
         used = {}
 
@@ -531,18 +561,23 @@ def _check_links(path: str, ext: str) -> int:
                 raise damaged(f"{label} points outside the file")
             if target not in names:
                 raise damaged(f"{label} ({target}) is missing from the file")
-            content_type, root = _PART_KINDS[kind]
-            listed = overrides.get(target) or defaults.get(target.rsplit(".", 1)[-1].lower())
-            if listed != content_type or root_of(target) != root:
+            if not is_kind(target, kind):
                 raise damaged(f"{label} points to {target}, which is not a {_KIND_NAMES[kind]}")
             if target in used:
                 raise damaged(f"{used[target]} and {label} both point to {target}")
             used[target] = label
             return target
 
-        root_part = next((target for kind, target in rels_of("").values()
+        package_links = rels_of("").values()
+        root_part = next((target for kind, target in package_links
                           if kind == "officeDocument" and target), None)
         main = "workbook" if ext == ".xlsx" else "presentation"
+        if root_part is None and any(kind == _STRICT_REL_PREFIX + "officeDocument"
+                                     for kind, _ in package_links):
+            raise IngestionError(
+                f"could not read {ext} file (it is saved in the Strict Open XML format, "
+                f"which upii cannot read); open it in {app} and save it as an ordinary "
+                f"{'Excel Workbook' if ext == '.xlsx' else 'PowerPoint Presentation'}")
         if root_part is None:
             raise IngestionError(
                 f"could not read {ext} file (it is a zip file with no {main} in it)")
@@ -554,26 +589,61 @@ def _check_links(path: str, ext: str) -> int:
                     for parent in ElementTree.fromstring(archive.read(root_part))
                     if _local(parent.tag) == group
                     for element in parent if _local(element.tag) == item]
-        seen_ids = set()
+        def link_of(element):
+            return next((value for key, value in element.attrib.items()
+                         if _local(key) == "id" and key.startswith("{")), None)
+
+        # Which slide each slide part belongs to, to name the owner of a notes page.
+        slide_of = {}
+        if ext == ".pptx":
+            for number, element in enumerate(declared, start=1):
+                kind, target = links.get(link_of(element), (None, None))
+                if kind == "slide" and target:
+                    slide_of.setdefault(target, f"slide {number}")
+        seen_ids, seen_names = set(), set()
         for number, element in enumerate(declared, start=1):
             if ext == ".xlsx":
-                label = f"worksheet '{_sheet_title(element.get('name', ''))}'"
+                title = _sheet_title(element.get("name", ""))
+                if title in seen_names:
+                    # Rows of both sheets would carry the same citation tag.
+                    raise damaged(f"two sheets are both named '{title}'")
+                seen_names.add(title)
+                label = f"worksheet '{title}'"
                 kinds = ("worksheet", "chartsheet")
             else:
                 label = f"slide {number}"
                 kinds = ("slide",)
-            link = next((value for key, value in element.attrib.items()
-                         if _local(key) == "id" and key.startswith("{")), None)
+            link = link_of(element)
             if link in seen_ids:
                 raise damaged(f"{label} reuses the link {link!r} of an earlier {item}")
             seen_ids.add(link)
             target = follow(label, link, links, kinds)
             if ext == ".pptx":
-                notes = [key for key, (kind, _) in rels_of(target).items() if kind == "notesSlide"]
+                slide_links = rels_of(target)
+                notes = []
+                for key, (kind, notes_part) in slide_links.items():
+                    # A link counts as a notes link by its type or by where it leads;
+                    # python-pptx finds notes only through the exact notes link type.
+                    if kind != "notesSlide" and not looks_like(notes_part, "notesSlide"):
+                        continue
+                    if kind != "notesSlide":
+                        raise damaged(f"{label} links to its notes page "
+                                      f"({notes_part or 'outside the file'}) "
+                                      f"with a link of the wrong kind")
+                    notes.append(key)
                 if len(notes) > 1:
                     raise damaged(f"{label} has more than one notes page")
                 for key in notes:
-                    follow(f"the notes page of {label}", key, rels_of(target), ("notesSlide",))
+                    notes_label = f"the notes page of {label}"
+                    notes_part = follow(notes_label, key, slide_links, ("notesSlide",))
+                    back = [part for kind, part in rels_of(notes_part).values()
+                            if kind == "slide"]
+                    if len(back) > 1:
+                        raise damaged(f"{notes_label} ({notes_part}) links back to "
+                                      f"more than one slide")
+                    if back and back[0] != target:
+                        owner = slide_of.get(back[0], back[0])
+                        raise damaged(f"{notes_label} ({notes_part}) belongs to {owner}")
     return len(declared)
 
 

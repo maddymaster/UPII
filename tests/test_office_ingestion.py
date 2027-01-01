@@ -838,14 +838,63 @@ BROKEN_LINKS = {
                                   "slide 2 points to ppt/slideLayouts/slideLayout1.xml, which is not a slide"),
     "pptx_two_slides_one_part": (".pptx", _sub(PRES_RELS, b'Target="slides/slide2.xml"', b'Target="slides/slide1.xml"'),
                                  "slide 1 and slide 2 both point to ppt/slides/slide1.xml"),
+    # H-167 #1: a link that leads to a notes page but is labelled as another kind of
+    # link, or carries a look-alike type; python-pptx would not find those notes.
+    "pptx_notes_link_labelled_as_layout": (
+        ".pptx", _sub(SLIDE1_RELS, b'relationships/notesSlide" Target', b'relationships/slideLayout" Target'),
+        "slide 1 links to its notes page (ppt/notesSlides/notesSlide1.xml) with a link of the wrong kind"),
+    "pptx_notes_link_labelled_as_layout_on_slide_2": (
+        ".pptx", _sub(SLIDE2_RELS, b'relationships/notesSlide" Target', b'relationships/slideLayout" Target'),
+        "slide 2 links to its notes page (ppt/notesSlides/notesSlide2.xml) with a link of the wrong kind"),
+    "pptx_notes_link_of_look_alike_type": (
+        ".pptx", _sub(SLIDE1_RELS, b"2006/relationships/notesSlide", b"2006/relationships2/notesSlide"),
+        "slide 1 links to its notes page (ppt/notesSlides/notesSlide1.xml) with a link of the wrong kind"),
+    "xlsx_sheet_link_of_look_alike_type": (
+        ".xlsx", _sub(WB_RELS, b'relationships/worksheet" Target="/xl/worksheets/sheet1.xml"',
+                      b'relationships2/worksheet" Target="/xl/worksheets/sheet1.xml"'),
+        "worksheet 'Sheet' has a link of the wrong kind"),
+    "pptx_slide_link_of_look_alike_type": (
+        ".pptx", _sub(PRES_RELS, b'relationships/slide" Target="slides/slide2.xml"',
+                      b'relationships2/slide" Target="slides/slide2.xml"'),
+        "slide 2 has a link of the wrong kind"),
+    # H-167 #2: the notes pages of two slides swapped; each still links back to its
+    # own slide, so the notes would be cited under the wrong slide.
+    "pptx_notes_pages_swapped": (
+        ".pptx", _both(_sub(SLIDE1_RELS, b"notesSlide1.xml", b"notesSlide2.xml"),
+                       _sub(SLIDE2_RELS, b"notesSlide2.xml", b"notesSlide1.xml")),
+        "the notes page of slide 1 (ppt/notesSlides/notesSlide2.xml) belongs to slide 2"),
+    "pptx_notes_page_links_back_to_two_slides": (
+        ".pptx", _sub("ppt/notesSlides/_rels/notesSlide1.xml.rels", b"</Relationships>",
+                      b'<Relationship Id="rId99" Type="http://schemas.openxmlformats.org/officeDocument/2006/'
+                      b'relationships/slide" Target="../slides/slide2.xml"/></Relationships>'),
+        "the notes page of slide 1 (ppt/notesSlides/notesSlide1.xml) links back to more than one slide"),
+    # H-167 #3: a part in an XML namespace the parser does not read comes out empty.
+    "xlsx_sheet_in_foreign_namespace": (
+        ".xlsx", _sub("xl/worksheets/sheet1.xml", b'xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"',
+                      b'xmlns="urn:other"'),
+        "worksheet 'Sheet' points to xl/worksheets/sheet1.xml, which is not a worksheet"),
+    "pptx_slide_in_foreign_namespace": (
+        ".pptx", _sub("ppt/slides/slide2.xml", b'xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"',
+                      b'xmlns:p="urn:other"'),
+        "slide 2 points to ppt/slides/slide2.xml, which is not a slide"),
+    "pptx_notes_in_foreign_namespace": (
+        ".pptx", _sub("ppt/notesSlides/notesSlide1.xml",
+                      b'xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"', b'xmlns:p="urn:other"'),
+        "the notes page of slide 1 points to ppt/notesSlides/notesSlide1.xml, which is not a notes page"),
+    # H-167 #4: two sheets with the same name; rows of both would carry one citation.
+    "xlsx_two_sheets_same_name": (".xlsx", _sub(WB, b'name="Other"', b'name="Sheet"'),
+                                  "two sheets are both named 'Sheet'"),
+    "xlsx_sheet_names_made_equal": (
+        ".xlsx", _sub(WB, b'name="A B"', b'name="A  B"'), "two sheets are both named 'A  B'",
+        lambda path: _make_xlsx(path, {"A  B": [["k"], ["two spaces"]], "A B": [["k"], ["one space"]]})),
 }
 
 
 @pytest.mark.parametrize("case", sorted(BROKEN_LINKS))
 def test_broken_internal_link_rejects_the_whole_file_by_name(tmp_path, case, caplog):
-    ext, change, expected = BROKEN_LINKS[case]
+    ext, change, expected, *builder = BROKEN_LINKS[case]
     whole = tmp_path / f"whole{ext}"
-    (_two_sheet_book if ext == ".xlsx" else _three_slide_deck)(whole)
+    (builder[0] if builder else _two_sheet_book if ext == ".xlsx" else _three_slide_deck)(whole)
     folder = tmp_path / "folder"
     folder.mkdir()
     damaged = folder / f"damaged{ext}"
@@ -893,6 +942,39 @@ def test_intact_books_and_decks_pass_the_link_check(tmp_path):
     assert "[Slide 2 notes] draft" in docs["deck.pptx"].content
     assert "[Slide 3] no notes here" in docs["deck.pptx"].content
     assert "Slide 3 notes" not in docs["deck.pptx"].content
+
+
+def test_notes_pages_without_a_link_back_to_their_slide_are_accepted(tmp_path):
+    # The link from a notes page back to its slide is checked only when it is there.
+    deck = tmp_path / "deck.pptx"
+    _three_slide_deck(tmp_path / "whole.pptx")
+    back = (b'<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/'
+            b'relationships/slide" Target="../slides/slide%d.xml"/>')
+    _repack(tmp_path / "whole.pptx", deck,
+            _both(_sub("ppt/notesSlides/_rels/notesSlide1.xml.rels", back % 1, b""),
+                  _sub("ppt/notesSlides/_rels/notesSlide2.xml.rels", back % 2, b"")))
+    loader = LocalLoader()
+    (doc,) = list(loader.load(str(deck)))
+    assert loader.errors == []
+    assert "note0499 [Slide 1 notes]" in doc.content
+    assert "[Slide 2 notes] draft" in doc.content
+    assert "Slide 3 notes" not in doc.content
+
+
+@pytest.mark.parametrize("ext", [".xlsx", ".pptx"])
+def test_strict_open_xml_files_are_refused_with_a_clear_message(tmp_path, ext):
+    # Neither openpyxl nor python-pptx reads the Strict Open XML format; such a file
+    # was refused before as well, now with a message saying why.
+    whole = tmp_path / f"whole{ext}"
+    (_two_sheet_book if ext == ".xlsx" else _three_slide_deck)(whole)
+    strict = tmp_path / f"strict{ext}"
+    _repack(whole, strict, _sub("_rels/.rels", b"http://schemas.openxmlformats.org/officeDocument/2006/"
+                                b"relationships/officeDocument",
+                                b"http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument"))
+    loader = LocalLoader()
+    assert list(loader.load(str(strict))) == []
+    (_, message), = loader.errors
+    assert "saved in the Strict Open XML format, which upii cannot read" in message
 
 
 def test_sheet_count_check_catches_a_missing_sheet_on_its_own(tmp_path, monkeypatch):
