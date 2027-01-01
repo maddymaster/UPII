@@ -30,6 +30,29 @@ Versions remain `0.x` until signed installers ship as `v1.0.0`.
   80 held-out test) and `eval/run_fusion_eval.py`. Recency in that eval is scored against
   the benchmark anchor date (2026-12-30), so its results do not drift over time.
 
+### Fixed
+
+- Editing a file so that its content matches another stored file no longer leaves the
+  file's old text in memory. Ingesting such a file again also clears old text left by
+  earlier versions.
+- Removing or editing one of several files with identical content no longer removes that
+  content from memory while another copy still holds the same bytes on disk. Each copy
+  is recorded with its own path, file type and first ingest time, and a copy that takes
+  over is listed and filtered (for example by MCP source filters) with its own type.
+  Before the content is left to a copy, that file is checked on disk: a copy that was
+  deleted, emptied or changed is dropped, so its old text is not kept. Connector items
+  (email messages, calendar events) are not files and are kept; a file that cannot be
+  read (for example a permission error) is kept with a warning. Copies ingested before
+  this change are recorded the next time they are ingested.
+- An ingest that stops before its vectors are written (full disk, killed process) is
+  completed by ingesting the same files again with the same chunk settings; it used to
+  be skipped and stay missing from search. Tasks the user already has, including
+  completed ones, are kept, and extracting the same text again (a repair or a forced
+  ingest) no longer adds the same task twice. Not repaired automatically: a vector
+  write that partly succeeded, an interrupted delete, a forced ingest of identical files
+  in one batch, a change of chunk settings, and two processes writing at once. Documents
+  left unindexed by earlier versions are not detected either.
+
 ## [0.10.1] - 2026-12-26
 
 ### Docs
