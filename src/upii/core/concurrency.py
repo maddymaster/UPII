@@ -1,3 +1,5 @@
+"""Lightweight concurrency primitives: safe synchronous execution and daemon thread workers."""
+
 import threading
 import traceback
 import logging

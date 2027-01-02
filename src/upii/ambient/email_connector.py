@@ -1,3 +1,5 @@
+"""Parse .mbox and .eml messages and replace likely sensitive patterns in body text."""
+
 import mailbox
 import os
 import email

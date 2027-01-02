@@ -1,3 +1,5 @@
+"""Logging setup: a rotating file handler plus a console handler wired to the root logger."""
+
 import logging
 import logging.handlers
 import sys

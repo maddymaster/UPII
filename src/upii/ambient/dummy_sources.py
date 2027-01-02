@@ -1,3 +1,8 @@
+"""Dummy ambient sources for development and testing.
+
+Simulates browser visits and calendar events with random capture.
+"""
+
 import time
 import random
 from upii.ambient.sources import Source, registry
@@ -11,12 +16,14 @@ class BrowserSource(Source):
         self.thread = None
         
     def start(self):
+        """Start the simulated browser-capture daemon loop."""
         self.is_running = True
         self.thread = SafeRunner.run_daemon(self._loop, name="BrowserWatcher")
-        
+
     def stop(self):
+        """Signal the daemon to stop without waiting. The current iteration may still capture an event."""
         self.is_running = False
-        
+
     def _loop(self):
         while self.is_running:
             time.sleep(10) # Simulate infrequent capture
@@ -32,15 +39,17 @@ class CalendarSource(Source):
     """Simulates capturing calendar metadata."""
     def __init__(self):
         super().__init__("calendar", "Ingests event titles and participants.")
-        
+
     def start(self):
+        """Start the simulated calendar-capture daemon loop."""
         self.is_running = True
         # Calendar might be poll-once or interval
         self.thread = SafeRunner.run_daemon(self._loop, name="CalendarWatcher")
-        
+
     def stop(self):
+        """Signal the daemon to stop without waiting. The current iteration may still capture an event."""
         self.is_running = False
-        
+
     def _loop(self):
         while self.is_running:
             time.sleep(20)

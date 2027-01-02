@@ -1,3 +1,5 @@
+"""iCalendar (.ics) parser that extracts event metadata. Events are staged to the approval inbox by default; direct_write=True skips the inbox."""
+
 import os
 import re
 import datetime

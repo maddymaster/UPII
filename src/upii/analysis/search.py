@@ -1,3 +1,5 @@
+"""Unified search entry point delegating to the fusion rehydrator."""
+
 from typing import List, Optional, Dict
 from datetime import datetime, timedelta
 import json
@@ -7,6 +9,8 @@ from upii.analysis.embeddings import Embedder
 from upii.storage.db import DB
 
 class SearchEngine:
+    """Unified search engine delegating to the ContextRehydrator."""
+
     def __init__(self):
         self.vector_store = LocalVectorStore()
         self.embedder = Embedder.get_instance()
