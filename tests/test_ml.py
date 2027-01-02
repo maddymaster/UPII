@@ -19,7 +19,7 @@ def test_embedder_singleton():
     e2 = Embedder.get_instance()
     assert e1 is e2
 
-def test_embedder_batching():
+def test_embedder_batching(monkeypatch):
     # Mock SentenceTransformer to avoid loading real model
     with patch("upii.analysis.embeddings.SentenceTransformer") as mock_cls:
         mock_model = MagicMock()
@@ -29,8 +29,9 @@ def test_embedder_batching():
         mock_res.tolist.return_value = [[0.1, 0.2]] * 5
         mock_model.encode.return_value = mock_res
         
-        # Reset singleton to ensure mock is used
-        Embedder._instance = None 
+        # Reset singleton to ensure mock is used; restored afterwards, so later tests do
+        # not embed with the mock.
+        monkeypatch.setattr(Embedder, "_instance", None)
         
         e = Embedder()
         texts = ["hello"] * 5

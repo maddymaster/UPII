@@ -5,8 +5,10 @@ Every place that promotes content into long-term memory (the `ingest` command, t
 semantics are defined once:
 
 - **dedup**   — re-ingesting unchanged bytes is a no-op (same ``content_hash`` present).
-- **edit**    — a changed file keeps its path but gets a new ``content_hash``; the prior
-                version at that path (chunks + vectors + metadata) is removed first.
+- **edit**    — a changed file keeps its path but gets a new ``content_hash``. Chunks whose
+                text is unchanged keep their id and stored vector; only new or changed
+                chunks are embedded. The prior version (chunks + vectors + metadata) is
+                removed before the new one is written.
 - **delete**  — removing a file purges its chunks, vectors and metadata.
 
 Identity is content-addressed throughout: ``doc_id = doc_id_for(content_hash)`` and the
@@ -14,9 +16,12 @@ chunk id is a pure function of (chunk text, chunker config). Storage is therefor
 function of the corpus + config — re-ingesting converges to an identical state.
 """
 
+import hashlib
+from array import array
 from dataclasses import dataclass
 from typing import List, Optional
 
+from upii.core.config import config
 from upii.core.types import Document, Chunk
 from upii.ingestion.identity import doc_id_for
 from upii.core.timeutil import document_datetime_to_naive_utc
@@ -35,31 +40,72 @@ class IngestResult:
     removed_chunks: int = 0  # stale chunks purged (prior version of an edited file)
     chunks: Optional[List[Chunk]] = None  # populated when (re)stored, else None
     doc_path: Optional[str] = None  # source path, so batch callers can report per-doc
+    reused_chunks: int = 0   # unchanged chunks that kept their stored vector
+    re_embedded_chunks: int = 0  # new or changed chunks that were embedded
 
 
-def _purge_prior_versions(doc: Document, db, vector_store, before_delete=None) -> int:
-    """Remove any document previously stored at ``doc.path`` whose content differs.
+def _prior_versions(doc: Document, db) -> list:
+    """Documents stored at ``doc.path`` whose content differs from ``doc``."""
+    return [d for d in db.get_documents_by_path(doc.path)
+            if d["content_hash"] != doc.content_hash]
 
-    Returns the number of stale chunks purged. This is the edit path: same source
-    path, new content hash.
 
-    ``before_delete`` is called at most once, immediately before the first deletion.
-    A batch caller uses it to flush buffered vector writes first: a pending write for
-    a document we are about to delete would otherwise land *after* the delete and
-    resurrect its vectors.
+def _remove_versions(prior: list, db, vector_store, model=None, flush=None):
+    """Remove the documents in ``prior``, the earlier versions of a file being ingested.
+
+    Returns ``(removed, known)``: the number of stale chunks purged, and the vectors that
+    can be reused, as ``{chunk id: vector}``. This is the edit path: same source path, new
+    content hash. A version's vectors are reusable only if its stamp matches them and
+    ``model``; with ``model=None`` none are.
+
+    ``flush`` is called at most once, before any vector is read or anything is deleted: a
+    pending write for a document we are about to delete would otherwise land *after* the
+    delete and resurrect its vectors.
     """
-    removed = 0
-    for prior in db.get_documents_by_path(doc.path):
-        if prior["content_hash"] == doc.content_hash:
-            continue
-        if before_delete is not None:
-            before_delete()
-            before_delete = None
-        res = db.delete_document(prior["content_hash"])
+    if prior and flush is not None:
+        flush()
+    removed, known = 0, {}
+    for old in prior:
+        if model is not None:
+            rows = vector_store.embeddings_for_doc(old["doc_id"])
+            if db.get_index_stamp(old["doc_id"]) == _index_stamp(model, old["doc_id"], rows):
+                known.update(rows)
+        res = db.delete_document(old["content_hash"])
         if res:
             vector_store.delete(res["doc_id"])
             removed += len(res["chunk_ids"])
-    return removed
+    return removed, known
+
+
+def _model_name(embedder) -> str:
+    """The model ``embedder`` uses now, or else the one in the settings."""
+    name = getattr(embedder, "model_name", None)
+    return name if isinstance(name, str) else str(getattr(config, "embedding_model", ""))
+
+
+def _index_stamp(model: str, doc_id: str, rows) -> str:
+    """Ties a document's stored vectors to the embedding model they were made with.
+
+    ``rows`` are the document's ``(chunk id, vector)`` rows. The stamp covers the vectors
+    themselves, so it stops matching when anything else replaces them (an older release,
+    for example) or when a write stopped half way. It covers the ``doc_id``, a hash of the
+    file's content, so no file can carry a valid stamp for itself in its own frontmatter.
+    """
+    digest = hashlib.sha256(f"{doc_id}:{model}".encode("utf-8"))
+    # The vector store keeps 32-bit floats, so compare at that precision.
+    for chunk_id, vector in sorted((i, array("f", v).tobytes()) for i, v in rows):
+        digest.update(chunk_id.encode("utf-8") + vector)
+    return digest.hexdigest()
+
+
+def _embed(embedder, texts) -> list:
+    """Embed ``texts``, refusing an answer that does not hold one vector per text."""
+    if not texts:
+        return []
+    vectors = embedder.embed(texts)
+    if len(vectors) != len(texts) or any(v is None or len(v) == 0 for v in vectors):
+        raise ValueError(f"The embedding model did not return a vector for each of {len(texts)} chunks")
+    return vectors
 
 
 def _ingest_core(doc, db, vector_store, embedder, chunker, force, flush=None):
@@ -70,7 +116,8 @@ def _ingest_core(doc, db, vector_store, embedder, chunker, force, flush=None):
     keeping the dedup / edit / delete semantics defined exactly once, here.
 
     ``flush`` (batch callers only) writes out any buffered vectors; it is invoked
-    before anything is deleted, so a buffered write can never resurrect deleted rows.
+    before a prior version is read or anything is deleted, so its vectors can be reused
+    and a buffered write can never resurrect deleted rows.
     """
     doc_id = doc_id_for(doc.content_hash)
     doc.doc_id = doc_id
@@ -80,13 +127,37 @@ def _ingest_core(doc, db, vector_store, embedder, chunker, force, flush=None):
         return IngestResult(status="skipped", doc_id=doc_id, content_hash=doc.content_hash,
                             doc_path=doc.path), []
 
-    # 2. Edit: drop any prior version of this file before writing the new one.
-    removed = _purge_prior_versions(doc, db, vector_store, before_delete=flush)
+    # 2. Edit: drop any prior version of this file before writing the new one, and keep its
+    #    vectors at hand. An embedding that fails after this leaves the file out of the index
+    #    until it is ingested again. ``force`` reuses nothing. The versions are looked up
+    #    once, before the model loads or the buffer is written: either can take long, and a
+    #    version that another writer stores meanwhile must not be removed.
+    prior = _prior_versions(doc, db)
+    if hasattr(type(embedder), "bound"):
+        embedder = embedder.bound()  # one loaded model for the whole document
+    model = _model_name(embedder)
+    removed, known = _remove_versions(prior, db, vector_store,
+                                      None if force else model, flush)
 
-    # 3. Chunk + embed.
+    # 3. Chunk + embed what the prior version did not hold. A chunk id is a hash of the
+    #    chunk's text and the chunker config, so an equal id means an equal vector as long
+    #    as the model is the same.
     chunks = chunker.chunk(doc)
-    texts = [c.text for c in chunks]
-    embeddings = embedder.embed(texts) if texts else []
+    changed = [c for c in chunks if c.chunk_hash not in known]
+    vectors = _embed(embedder, [c.text for c in changed])
+    same_model = _model_name(embedder) == model
+    if not same_model and len(changed) < len(chunks):
+        changed = chunks  # the model changed meanwhile: do not mix the two
+        vectors = _embed(embedder, [c.text for c in changed])
+    for chunk, vector in zip(changed, vectors):
+        chunk.embedding = vector
+    for chunk in chunks:
+        if chunk.embedding is None:
+            chunk.embedding = known[chunk.chunk_hash]
+    # Without a stamp the vectors are never reused.
+    stamp = (_index_stamp(model, doc_id, [(c.chunk_hash, c.embedding) for c in chunks])
+             if same_model else None)
+
     # One convention for every stored document timestamp: naive UTC. Frontmatter
     # dates may carry an offset (e.g. "...Z"), file mtimes are local wall-clock time.
     if doc.created_at is not None:
@@ -94,13 +165,12 @@ def _ingest_core(doc, db, vector_store, embedder, chunker, force, flush=None):
         if normalised is not None:
             doc.created_at = normalised
     doc_ts = doc.created_at.isoformat() if doc.created_at is not None else None
-    for i, chunk in enumerate(chunks):
-        chunk.embedding = embeddings[i]
+    for chunk in chunks:
         if chunk.timestamp is None and doc_ts is not None:
             chunk.timestamp = doc_ts
 
     # 4. Store metadata.
-    db.upsert_document(doc, doc_id)
+    db.upsert_document(doc, doc_id, index_stamp=stamp)
     db.add_chunks(chunks)
 
     # 4b. Extract entities per chunk and write the knowledge-graph nodes + edges.
@@ -133,6 +203,8 @@ def _ingest_core(doc, db, vector_store, embedder, chunker, force, flush=None):
             content_hash=doc.content_hash,
             n_chunks=len(chunks),
             removed_chunks=removed,
+            reused_chunks=len(chunks) - len(changed),
+            re_embedded_chunks=len(changed),
             chunks=chunks,
             doc_path=doc.path,
         ),

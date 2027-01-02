@@ -60,6 +60,9 @@ CHUNKS_V1_STEPS = [
 
 _MAX_VARS = 500  # ids per IN (...) query, well under SQLite's variable limit
 
+# Metadata key for the stamp of a document's vectors and the model that made them.
+_INDEX_STAMP = "index_stamp"
+
 
 class DB:
     """SQLite wrapper for metadata storage."""
@@ -362,7 +365,26 @@ class DB:
         finally:
             conn.close()
 
-    def upsert_document(self, doc: Document, doc_id: str) -> str:
+    def get_index_stamp(self, doc_id: str) -> Optional[str]:
+        """The stamp :meth:`upsert_document` stored for a document, or ``None``."""
+        conn = self.get_connection()
+        try:
+            row = conn.execute("SELECT metadata FROM documents WHERE doc_id = ?",
+                               (doc_id,)).fetchone()
+            metadata = json.loads(row[0]) if row and row[0] else None
+            return metadata.get(_INDEX_STAMP) if isinstance(metadata, dict) else None
+        except ValueError:
+            return None  # unreadable metadata counts as no stamp
+        finally:
+            conn.close()
+
+    def upsert_document(self, doc: Document, doc_id: str, index_stamp: Optional[str] = None) -> str:
+        """Store a document row. ``index_stamp`` records what its vectors were made with; it
+        is kept in the metadata of a new row and replaces any value the file itself brought."""
+        metadata = dict(doc.metadata or {})
+        metadata.pop(_INDEX_STAMP, None)
+        if index_stamp is not None:
+            metadata[_INDEX_STAMP] = index_stamp
         conn = self.get_connection()
         cursor = conn.cursor()
         
@@ -381,7 +403,7 @@ class DB:
                     doc.source_type,
                     doc.created_at,
                     doc.content_hash,
-                    json.dumps(doc.metadata, default=str)
+                    json.dumps(metadata, default=str)
                 )
             )
             conn.commit()

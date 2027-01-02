@@ -14,6 +14,24 @@ Versions remain `0.x` until signed installers ship as `v1.0.0`.
 
 ## [Unreleased]
 
+### Added
+
+- **Changed files are re-indexed in part.** When a file is edited, chunks whose text did not
+  change keep their id and stored vector, and only new or changed chunks are embedded.
+  `IngestResult` reports `reused_chunks` and `re_embedded_chunks`. Chunk boundaries are as
+  before, so text that is inserted or removed also moves, and re-embeds, the chunks after it.
+  Vectors are reused only if they are exactly the ones stored with the file and were made by
+  the embedding model in use; otherwise, and with `--force`, the whole file is embedded again.
+  The first edit after upgrading, or after `--force` on an unchanged file with another model,
+  also embeds the whole file. If a model is replaced under the same name, run `upii ingest --force`. As before, the
+  old version is removed first, so if embedding fails the file is missing from the index until
+  it is ingested again.
+
+### Fixed
+
+- An embedding model that does not return exactly one non-empty vector per chunk now stops the
+  ingest of that file with a clear message.
+
 ### Changed
 
 - Licence: UPII is now under AGPL-3.0, with a commercial licence available from DataFrontier.

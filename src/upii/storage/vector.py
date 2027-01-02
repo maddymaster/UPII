@@ -8,7 +8,7 @@ import uuid
 
 import lancedb
 import pyarrow as pa
-from typing import List, Optional, Dict, Any
+from typing import List, Optional, Dict, Any, Tuple
 from datetime import datetime, timedelta
 from upii.core.config import config
 from upii.core.types import Chunk
@@ -276,6 +276,19 @@ class LocalVectorStore:
             table.delete(f"id IN ({quoted})")
         except Exception as e:
             raise StorageError(f"LanceDB delete error: {e}")
+
+    def embeddings_for_doc(self, doc_id: str) -> List[Tuple[str, List[float]]]:
+        """``(chunk id, vector)`` for every row stored for one document."""
+        table = self._get_table()
+        if table is None:
+            return []
+        try:
+            safe = doc_id.replace("'", "''")
+            t = (table.search().where(f"doc_id = '{safe}'").select(["id", "vector"])
+                 .limit(None).to_arrow())
+        except Exception as e:
+            raise StorageError(f"LanceDB read error: {e}")
+        return list(zip(t.column("id").to_pylist(), t.column("vector").to_pylist()))
 
     def search(self, query_vec: List[float], limit: int = 5, where_clause: Optional[str] = None) -> List[Chunk]:
         table = self._get_table()

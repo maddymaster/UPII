@@ -1,5 +1,6 @@
 import os
 import sys
+import threading
 from typing import List, Optional
 
 from upii.analysis.model_cache import model_is_cached  # noqa: F401
@@ -35,20 +36,43 @@ from sentence_transformers import SentenceTransformer  # noqa: E402
 
 class Embedder:
     _instance = None
+    _named = (None, None)  # a loaded model and the setting it was loaded under
+    _lock = threading.RLock()
 
     @classmethod
     def get_instance(cls):
-        if cls._instance is None:
+        return cls._loaded()[0]
+
+    @classmethod
+    def _loaded(cls):
+        """The loaded model and its name. It stays loaded when the setting changes."""
+        with cls._lock:
             model_name = getattr(config, 'embedding_model', 'all-MiniLM-L6-v2')
-            # Suppress tqdm progress bars during model loading and encoding.
-            from transformers.utils.logging import disable_progress_bar  # noqa: E402
-            disable_progress_bar()
-            import logging  # noqa: E402
-            logging.getLogger("sentence_transformers").setLevel(logging.WARNING)
-            cls._instance = SentenceTransformer(model_name)
-        return cls._instance
+            if cls._instance is None:
+                # Suppress tqdm progress bars during model loading and encoding.
+                from transformers.utils.logging import disable_progress_bar  # noqa: E402
+                disable_progress_bar()
+                import logging  # noqa: E402
+                logging.getLogger("sentence_transformers").setLevel(logging.WARNING)
+                cls._instance = SentenceTransformer(model_name)
+            if cls._named[0] is not cls._instance:
+                cls._named = (cls._instance, model_name)
+            return cls._named
+
+    def bound(self) -> "BoundEmbedder":
+        """An embedder that keeps the model loaded now, whatever is loaded or set later."""
+        return BoundEmbedder(*self._loaded())
 
     def embed(self, texts: List[str], batch_size: int = 32) -> List[List[float]]:
-        model = self.get_instance()
-        embeddings = model.encode(texts, batch_size=batch_size, show_progress_bar=False)
+        return self.bound().embed(texts, batch_size)
+
+
+class BoundEmbedder:
+    """One loaded model together with its name."""
+
+    def __init__(self, model, model_name: str):
+        self._model, self.model_name = model, model_name
+
+    def embed(self, texts: List[str], batch_size: int = 32) -> List[List[float]]:
+        embeddings = self._model.encode(texts, batch_size=batch_size, show_progress_bar=False)
         return embeddings.tolist()
