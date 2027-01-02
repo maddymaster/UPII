@@ -27,6 +27,8 @@ WAS_APPROVED = "was_approved"
 
 @dataclass
 class InboxResult:
+    """Outcome of an inbox approve or reject operation."""
+
     outcome: str
     event: Dict
     chunks: int = 0

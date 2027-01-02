@@ -23,6 +23,8 @@ from dataclasses import dataclass
 
 @dataclass
 class Entity:
+    """A named entity extracted from text by rule-based matching."""
+
     name: str
     category: str      # PERSON | ORG | PROJECT
     confidence: float
@@ -100,6 +102,7 @@ class EntityExtractor:
         self._name_re = re.compile(r"\b([A-Z][a-z]+)(?:[ \t]+([A-Z][a-z]+))?\b")
 
     def extract(self, text: str) -> List[Entity]:
+        """Run all entity rules on *text* and return unique entities in rule order."""
         entities: List[Entity] = []
         seen = set()
         # Character spans already claimed by a higher-precedence rule, so a token

@@ -1,3 +1,5 @@
+"""iCalendar (.ics) parser that extracts event metadata and stages it to the approval inbox."""
+
 import os
 import re
 import datetime
