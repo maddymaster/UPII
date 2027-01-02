@@ -98,6 +98,10 @@ class DB:
             """,
             "CREATE INDEX IF NOT EXISTS idx_docs_hash ON documents(content_hash);",
             "CREATE INDEX IF NOT EXISTS idx_docs_path ON documents(source_path);",
+            # document_paths is created by _create_document_paths, with its first fill.
+            # Documents whose metadata is stored but whose vectors are not written yet.
+            # A row left behind by a failed or killed ingest means "index this again".
+            "CREATE TABLE IF NOT EXISTS unindexed_documents (doc_id TEXT PRIMARY KEY);",
             CHUNKS_TABLE.format(name="chunks"),
             "CREATE INDEX IF NOT EXISTS idx_chunks_doc ON chunks(doc_id);",
             TASKS_TABLE.format(name="tasks"),
@@ -173,7 +177,57 @@ class DB:
             raise StorageError(f"Failed to init DB: {e}")
         finally:
             conn.close()
+        self._create_document_paths()
         self._migrate_chunks_v1()
+
+    def _create_document_paths(self) -> None:
+        """Create ``document_paths`` and fill it from a store of an earlier version.
+
+        One row per path that holds stored content: the file (or connector item) at
+        source_path holds the bytes with content_hash, read as source_type since
+        first_ingested_at. documents.source_path is one of these paths; every file with
+        the same bytes has its own row, so editing or removing one copy does not take
+        the content away from the others, and a copy that takes over brings its own
+        type and time. Filled from ingested files only, never from a file's own metadata.
+
+        In a store from an earlier version each document's own path holds it; further
+        copies are recorded the next time they are ingested. The table is created and
+        filled in one transaction, so a first start that is interrupted leaves no table
+        and the next start creates and fills it.
+        """
+        exists = "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'document_paths'"
+        conn = sqlite3.connect(self.path, timeout=30, isolation_level=None)
+        try:
+            if conn.execute(exists).fetchone() is not None:
+                return
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                if conn.execute(exists).fetchone() is None:
+                    conn.execute(
+                        """
+                        CREATE TABLE document_paths (
+                            source_path TEXT PRIMARY KEY,
+                            content_hash TEXT NOT NULL,
+                            source_type TEXT NOT NULL,
+                            first_ingested_at TIMESTAMP NOT NULL
+                        );
+                        """
+                    )
+                    conn.execute(
+                        "INSERT OR IGNORE INTO document_paths "
+                        "(source_path, content_hash, source_type, first_ingested_at) "
+                        "SELECT source_path, content_hash, source_type, "
+                        "COALESCE(ingestion_time, created_at, CURRENT_TIMESTAMP) "
+                        "FROM documents ORDER BY source_path, content_hash"
+                    )
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+        except sqlite3.Error as e:
+            raise StorageError(f"Failed to init DB: {e}")
+        finally:
+            conn.close()
 
     @staticmethod
     def _chunks_key(cur) -> List[str]:
@@ -363,16 +417,31 @@ class DB:
             conn.close()
 
     def upsert_document(self, doc: Document, doc_id: str) -> str:
+        """Store the document row and mark it unindexed, in one transaction.
+
+        The caller clears the mark with :meth:`mark_indexed` once the vectors are
+        written. ``doc.path`` is recorded as holding this content (see
+        :meth:`set_document_path`) and becomes the document's own path, with its own
+        source type and first ingest time; other paths holding the same bytes keep
+        their rows.
+        """
         conn = self.get_connection()
         cursor = conn.cursor()
-        
+
         try:
+            cursor.execute("INSERT OR IGNORE INTO unindexed_documents (doc_id) VALUES (?)", (doc_id,))
+            self._write_path(cursor, doc.path, doc.content_hash, doc.source_type)
+            first = cursor.execute(
+                "SELECT first_ingested_at FROM document_paths WHERE source_path = ?", (doc.path,)
+            ).fetchone()[0]
             cursor.execute(
                 """
-                INSERT INTO documents (doc_id, source_path, source_type, created_at, content_hash, metadata)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO documents (doc_id, source_path, source_type, created_at, ingestion_time, content_hash, metadata)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(content_hash) DO UPDATE SET
                     source_path=excluded.source_path,
+                    source_type=excluded.source_type,
+                    ingestion_time=excluded.ingestion_time,
                     modified_at=CURRENT_TIMESTAMP
                 """,
                 (
@@ -380,6 +449,7 @@ class DB:
                     doc.path,
                     doc.source_type,
                     doc.created_at,
+                    first,
                     doc.content_hash,
                     json.dumps(doc.metadata, default=str)
                 )
@@ -416,7 +486,9 @@ class DB:
             conn.close()
 
     def get_documents_by_path(self, source_path: str) -> List[Dict[str, str]]:
-        """Return [{doc_id, content_hash}] for every document stored at a path.
+        """Return [{doc_id, content_hash}] for every document stored at a path:
+        the content the path holds (``document_paths``), and any document whose own
+        path it still is.
 
         Used by the edit path: a changed file keeps its ``source_path`` but gets a
         new ``content_hash``, so we look up prior versions by path to clean them up.
@@ -426,13 +498,132 @@ class DB:
         cursor = conn.cursor()
         try:
             cursor.execute(
-                "SELECT doc_id, content_hash FROM documents WHERE source_path = ?",
-                (source_path,),
+                "SELECT doc_id, content_hash FROM documents WHERE source_path = ? "
+                "UNION "
+                "SELECT d.doc_id, d.content_hash FROM document_paths p "
+                "JOIN documents d ON d.content_hash = p.content_hash WHERE p.source_path = ?",
+                (source_path, source_path),
             )
             return [
                 {"doc_id": row["doc_id"], "content_hash": row["content_hash"]}
                 for row in cursor.fetchall()
             ]
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _write_path(cursor, source_path: str, content_hash: str, source_type: str) -> None:
+        # The first ingest time is kept while the path holds the same content.
+        cursor.execute(
+            """
+            INSERT INTO document_paths (source_path, content_hash, source_type, first_ingested_at)
+            VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+            ON CONFLICT(source_path) DO UPDATE SET
+                first_ingested_at = CASE WHEN document_paths.content_hash = excluded.content_hash
+                                         THEN document_paths.first_ingested_at
+                                         ELSE excluded.first_ingested_at END,
+                content_hash = excluded.content_hash,
+                source_type = excluded.source_type
+            """,
+            (source_path, content_hash, source_type),
+        )
+
+    def get_path_hash(self, source_path: str) -> Optional[str]:
+        """The content hash ``source_path`` currently holds, or None."""
+        conn = self.get_connection()
+        try:
+            row = conn.execute(
+                "SELECT content_hash FROM document_paths WHERE source_path = ?", (source_path,)
+            ).fetchone()
+            return row[0] if row else None
+        finally:
+            conn.close()
+
+    def set_document_path(self, source_path: str, content_hash: str, source_type: str) -> None:
+        """Record that ``source_path`` holds ``content_hash``, read as ``source_type``.
+        A path holds one content at a time; its first ingest time is kept while that
+        content stays the same."""
+        conn = self.get_connection()
+        try:
+            self._write_path(conn.cursor(), source_path, content_hash, source_type)
+            conn.commit()
+        except sqlite3.Error as e:
+            raise StorageError(f"Failed to record document path: {e}")
+        finally:
+            conn.close()
+
+    def get_document_paths(self, content_hash: str) -> List[Dict[str, Any]]:
+        """Every path recorded as holding ``content_hash``, ordered by path:
+        ``[{source_path, source_type, first_ingested_at}]``."""
+        conn = self.get_connection()
+        conn.row_factory = sqlite3.Row
+        try:
+            rows = conn.execute(
+                "SELECT source_path, source_type, first_ingested_at FROM document_paths "
+                "WHERE content_hash = ? ORDER BY source_path",
+                (content_hash,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+        finally:
+            conn.close()
+
+    def drop_document_path(self, source_path: str, content_hash: str) -> None:
+        """Record that ``source_path`` no longer holds ``content_hash``."""
+        conn = self.get_connection()
+        try:
+            conn.execute(
+                "DELETE FROM document_paths WHERE source_path = ? AND content_hash = ?",
+                (source_path, content_hash),
+            )
+            conn.commit()
+        except sqlite3.Error as e:
+            raise StorageError(f"Failed to drop document path: {e}")
+        finally:
+            conn.close()
+
+    def move_document(self, content_hash: str, source_path: str) -> None:
+        """Make ``source_path`` the document's own path, with that path's own source
+        type and first ingest time (``documents.metadata`` and ``created_at`` stay)."""
+        conn = self.get_connection()
+        try:
+            row = conn.execute(
+                "SELECT source_type, first_ingested_at FROM document_paths "
+                "WHERE source_path = ? AND content_hash = ?",
+                (source_path, content_hash),
+            ).fetchone()
+            if row is None:
+                return
+            conn.execute(
+                "UPDATE documents SET source_path = ?, source_type = ?, ingestion_time = ?, "
+                "modified_at = CURRENT_TIMESTAMP WHERE content_hash = ?",
+                (source_path, row[0], row[1], content_hash),
+            )
+            conn.commit()
+        except sqlite3.Error as e:
+            raise StorageError(f"Failed to move document: {e}")
+        finally:
+            conn.close()
+
+    def is_unindexed(self, doc_id: str) -> bool:
+        """True if this document's vectors were never confirmed as written."""
+        conn = self.get_connection()
+        try:
+            return conn.execute(
+                "SELECT 1 FROM unindexed_documents WHERE doc_id = ?", (doc_id,)
+            ).fetchone() is not None
+        finally:
+            conn.close()
+
+    def mark_indexed(self, doc_ids: List[str]) -> None:
+        """Record that these documents' vectors are written."""
+        conn = self.get_connection()
+        try:
+            conn.executemany(
+                "DELETE FROM unindexed_documents WHERE doc_id = ?", [(d,) for d in doc_ids]
+            )
+            conn.commit()
+        except sqlite3.Error as e:
+            raise StorageError(f"Failed to mark documents indexed: {e}")
         finally:
             conn.close()
 
@@ -472,6 +663,8 @@ class DB:
             cursor.execute("DELETE FROM entity_edges WHERE source_doc_id = ?", (doc_id,))
             cursor.execute("DELETE FROM tasks WHERE source_doc_id = ?", (doc_id,))
             cursor.execute("DELETE FROM chunks WHERE doc_id = ?", (doc_id,))
+            cursor.execute("DELETE FROM document_paths WHERE content_hash = ?", (content_hash,))
+            cursor.execute("DELETE FROM unindexed_documents WHERE doc_id = ?", (doc_id,))
             cursor.execute("DELETE FROM documents WHERE doc_id = ?", (doc_id,))
             conn.commit()
             return {"doc_id": doc_id, "chunk_ids": chunk_ids}
@@ -510,9 +703,25 @@ class DB:
         conn = self.get_connection()
         cursor = conn.cursor()
         try:
+            # Task ids are random, so extracting the same text again (a repair after
+            # an interrupted ingest, or a forced re-ingest) would add each task again
+            # and the copy would hide a task the user already completed. A task whose
+            # (description, source chunk, source document) was already stored before
+            # this call is skipped; identical tasks within one call are all kept.
+            doc_ids = sorted({t.source_doc_id for t in tasks if t.source_doc_id is not None})
+            existing = set()
+            for i in range(0, len(doc_ids), 500):
+                part = doc_ids[i:i + 500]
+                cursor.execute(
+                    "SELECT description, source_chunk_id, source_doc_id FROM tasks "
+                    f"WHERE source_doc_id IN ({','.join('?' * len(part))})",
+                    part,
+                )
+                existing.update(tuple(r) for r in cursor.fetchall())
             data = [
                 (t.task_id, t.description, t.status, t.source_chunk_id, t.source_doc_id)
                 for t in tasks
+                if (t.description, t.source_chunk_id, t.source_doc_id) not in existing
             ]
             cursor.executemany(
                 "INSERT OR IGNORE INTO tasks (task_id, description, status, source_chunk_id, source_doc_id) VALUES (?, ?, ?, ?, ?)",

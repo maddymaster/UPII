@@ -297,9 +297,10 @@ Every write path — `ingest`, watch-approve — flows through a single determin
 
 - **Identity is content-addressed.** `doc_id = hash(content)`, `chunk_id = hash(chunk_text, config)`. No random UUIDs, no wall-clock, no path dependence. Same input ⇒ same memory state.
 - **Per-document chunk isolation.** Chunk rows are keyed by `(chunk_id, doc_id)`. Shared text keeps a separate row per document, so delete and edit stay scoped to that file.
-- **Dedup** — re-ingesting unchanged bytes is a no-op.
-- **Edit** — a changed file re-chunks only what changed; unchanged chunk hashes stay stable; the prior version (chunks + vectors + metadata) is purged.
-- **Delete** — removal cleans chunks, vectors, and metadata together.
+- **Dedup** — re-ingesting unchanged bytes that are already fully indexed, without `--force`, writes no chunks or vectors; it may still record the file's path or clear an earlier version of that file. A forced ingest, or one that finishes an interrupted ingest, writes them again. Files with identical bytes share one stored document that records every path with its own file type, so editing or removing one copy keeps the content for the other copies, within the known limits. Listings and filters use the stored document's recorded path and type until a path is released. The other copies are checked on disk only when a file lets go of its content (an edit, or `remove_document(path=...)`); a copy is kept with a warning if it cannot be read, or if it is not found and its folder is missing or cannot be listed; a missing file with `#` in its name is kept without a warning. A file that cannot be reached is not always told apart from a deleted one (see the changelog for the known limits).
+- **Edit** — an edit that introduces new content re-chunks the whole file; unchanged chunks keep their hashes under the same settings; the prior version (chunks + vectors + metadata) is purged once no other file still holds it.
+- **Delete** — removal cleans chunks, vectors, and metadata together once no other file still holds the content.
+- **Repair** — if an ingest is interrupted before its vectors are written, ingesting the same files again with the same chunk settings completes it and keeps existing tasks. This covers documents marked as unfinished by this version only. A partly written vector batch, an interrupted delete, a forced batch of identical files, changed chunk settings and concurrent writers are not repaired automatically.
 
 Reproduce it yourself:
 
