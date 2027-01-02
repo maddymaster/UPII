@@ -13,6 +13,8 @@ from . import BaseBackend
 
 
 class FullHistoryBackend(BaseBackend):
+    """Baseline that sends every stored turn in order — no retrieval at all."""
+
     name = "full_history"
 
     def _search(self, query: str, user_id: str, top_k: int) -> list[dict]:

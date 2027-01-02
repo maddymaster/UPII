@@ -90,6 +90,7 @@ class Doctor:
         return f"{level}: {fixed} (ref: {ref})"
 
     def check_all(self) -> Dict[str, Any]:
+        """Run every health check and return a dict keyed by check name."""
         return {
             "sqlite": self.check_sqlite(),
             "vector_db": self.check_vector_db(),
@@ -101,6 +102,7 @@ class Doctor:
         }
 
     def check_sqlite(self) -> str:
+        """Verify the SQLite database at :data:`config.db_path` is readable and not corrupt."""
         try:
             # An empty memory is a valid state: the DB is created on first ingest.
             # Checked before connecting, since sqlite3.connect would create the file.
@@ -123,6 +125,7 @@ class Doctor:
             return self._failed("sqlite", "FAIL", f"FAIL: {e}", "database check failed")
 
     def check_vector_db(self) -> str:
+        """Verify the LanceDB vector store at :data:`config.vector_store_path` is accessible."""
         try:
             if not os.path.exists(config.vector_store_path):
                 return "READY: no vectors yet, created on first ingest"
@@ -133,6 +136,7 @@ class Doctor:
             return self._failed("vector_db", "FAIL", f"FAIL: {e}", "vector store check failed")
 
     def check_disk(self) -> str:
+        """Check free disk space on the partition holding the working directory."""
         try:
             # Check current directory partition
             total, used, free = shutil.disk_usage(".")
@@ -144,6 +148,7 @@ class Doctor:
             return self._failed("disk", "FAIL", f"FAIL: {e}", "disk check failed")
 
     def check_model(self) -> str:
+        """Verify Ollama connectivity and that :data:`config.llm_model` is available."""
         try:
             # LocalLLM probes Ollama when it is created
             from upii.analysis.llm import LocalLLM
@@ -201,6 +206,7 @@ class Doctor:
         return f"WARN: embedding model {model_name} is not cached; the first ingest downloads it (needs internet)"
 
     def check_last_ingestion(self) -> str:
+        """Return the timestamp of the most recent successful ingestion run."""
         try:
             # Doctor must never create files; DB() would create an empty upii.db.
             if not os.path.exists(config.db_path):

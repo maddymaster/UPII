@@ -44,6 +44,7 @@ SPLIT_TITLES = {"test": "test conversations (3-9)",
 
 
 def expected_cells(budgets, headline, mem0_cutoff) -> dict[str, list[str]]:
+    """Map each configuration name to the list of cell labels it must contribute."""
     b = [f"budget_{n}" for n in budgets]
     return {
         "full_history": ["all"],
@@ -192,6 +193,7 @@ def _f(v) -> str:
 
 def render(benchmark: str, rows: list[dict], categories: list[str], out_path: str,
            judge_model: str, resamples: int, seed: int, split: str | None = None) -> str:
+    """Write one Markdown file with an Overall and By-category table for every row."""
     base = os.path.dirname(os.path.abspath(out_path))
     locomo = benchmark == "locomo"
     lines = [f"# Memory benchmark tables: {benchmark}", ""]
@@ -227,6 +229,7 @@ def render(benchmark: str, rows: list[dict], categories: list[str], out_path: st
 
 
 def main(argv=None) -> int:
+    """CLI entry point: collect runs, verify completeness, write Markdown tables."""
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("runs", nargs="*", help="run folders (bench/memory/results/<name>)")
     ap.add_argument("--from", dest="from_dir", default=None,

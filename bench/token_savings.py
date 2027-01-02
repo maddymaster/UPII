@@ -74,6 +74,7 @@ QUESTIONS = [
 
 # -- counting -----------------------------------------------------------------
 def estimate_tokens(text: str) -> int:
+    """Count tokens in text using UPII's chars/4 heuristic."""
     from upii.analysis.llm import estimate_tokens as upii_estimate
 
     return upii_estimate(text)
@@ -111,6 +112,7 @@ def answer_prompt(question: str, chunks) -> str:
 
 @dataclass
 class Doc:
+    """A single ingested document with its path, identifier and text content."""
     rel_path: str
     doc_id: str
     text: str
@@ -155,6 +157,7 @@ def use_fresh_memory(folder: str) -> None:
 
 
 def ingest(corpus: str) -> List[Doc]:
+    """Ingest the corpus into a fresh store; return sorted list of Doc objects."""
     from upii.analysis.embeddings import Embedder
     from upii.ingestion.chunker import RecursiveChunker
     from upii.ingestion.loader import LocalLoader
@@ -229,6 +232,7 @@ def _pct(x: Optional[float]) -> str:
 
 
 def report(result: Dict, meta: Dict) -> str:
+    """Format the token-savings result as a Markdown report string."""
     c, s, st = result["corpus"], result["summary"], result["settings"]
     size = f"corpus {c['files']} files, {c['characters']} characters"
     lines = [
@@ -281,6 +285,7 @@ def _commit() -> str:
 
 
 def main(argv=None) -> int:
+    """CLI entry point: ingest corpus, run token-savings bench, write report and JSON."""
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--corpus", default=DEFAULT_CORPUS, help="corpus folder (default: demo_dataset/)")
     ap.add_argument("--out", default=DEFAULT_OUT, help="output folder (default: bench/results/, gitignored)")

@@ -26,6 +26,14 @@ class ToolDisabledError(Exception):
 
 
 class MCPService:
+    """Consent-aware facade over UPII's retrieval stack for the MCP tools.
+
+    Provides :meth:`search`, :meth:`ask`, and :meth:`list_sources` as a plain-Python
+    service so ``server.py`` can wire each to an MCP tool without duplicating consent,
+    enrichment or audit logic.  Heavy collaborators (search engine, LLM, DB) are
+    created lazily; importing this module never starts a model or opens LanceDB.
+    """
+
     def __init__(
         self,
         mcp_config: Optional[MCPConfig] = None,
@@ -47,6 +55,7 @@ class MCPService:
     # -- lazy collaborators ----------------------------------------------------
     @property
     def search_engine(self):
+        """The :class:`~upii.analysis.search.SearchEngine` (lazily created)."""
         if self._search_engine is None:
             from upii.analysis.search import SearchEngine
 
@@ -55,6 +64,7 @@ class MCPService:
 
     @property
     def llm(self):
+        """The :class:`~upii.analysis.llm.LocalLLM` (lazily created)."""
         if self._llm is None:
             from upii.analysis.llm import LocalLLM
 
@@ -157,6 +167,12 @@ class MCPService:
         since: Optional[str] = None,
         source: Optional[str] = None,
     ) -> List[Dict]:
+        """Search the corpus and return :param:`k` visible chunks matching *query*.
+
+        Respects consent filtering (visible source types) and the ``max_chunks_per_call``
+        ceiling from the MCP config.  An optional *since* narrows to recent chunks;
+        an optional *source* restricts to a single type.
+        """
         self._require("upii_search")
         # Cap the pool the client can pull at the configured ceiling, then apply
         # the allowlist filter, then truncate to the (capped) k so the *visible*
@@ -170,6 +186,13 @@ class MCPService:
         return results
 
     def ask(self, question: str, min_similarity: Optional[float] = None) -> Dict:
+        """Answer *question* from the corpus with a structured response.
+
+        Applies consent filtering to the candidate chunks, calls the LLM if any are
+        visible and relevant, then returns answer text, found flag, model info,
+        citations (only for cited sources), token usage and verification data.  Returns
+        ``found=False`` when no relevant or consented chunks exist.
+        """
         self._require("upii_ask")
         cap = max(1, int(self.cfg.max_chunks_per_call))
         limit = min(core_config.rag_max_chunks, cap)
@@ -237,6 +260,7 @@ class MCPService:
         }
 
     def list_sources(self) -> List[Dict]:
+        """Return every visible source type with its document and chunk counts."""
         self._require("upii_list_sources")
         try:
             summary = self.db.get_source_summary()

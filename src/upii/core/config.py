@@ -1,10 +1,27 @@
+"""Shared configuration for the UPII engine.
+
+Loaded from ``.upii_config.yaml`` (or defaults) on import so callers can
+access :data:`config` directly without a separate init step.  Exposed fields
+include path, chunking, model/RAG, and fusion-rank weights; overrides are
+applied by environment variables at load time.
+"""
+
 import os
 from pathlib import Path
 from dataclasses import dataclass, fields
 import yaml
 
+
 @dataclass
 class Config:
+    """Engine settings loaded from a YAML file or environment variables.
+
+    Every field is a mutable attribute after construction; callers that need
+    a per-call override can set the attribute on the returned instance before
+    passing it along.  ``load()`` applies ``UPII_LLM_PROVIDER`` and
+    ``UPII_RAG_MIN_SIMILARITY`` environment variables on top of the YAML values.
+    """
+
     db_path: str = "upii.db"
     vector_store_path: str = "upii_vectors"
     chunk_size: int = 1000
