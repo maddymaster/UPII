@@ -14,7 +14,17 @@ Versions remain `0.x` until signed installers ship as `v1.0.0`.
 
 ## [Unreleased]
 
+## [0.11.0] - 2027-01-02
+
 ### Added
+
+- Consent-gated mail and calendar connectors. `email` and `calendar` appear in
+  `upii sources list` and are off until enabled with
+  `upii sources enable <name> --path <path>`. `upii sources capture` reads local
+  `.mbox`, `.eml` and `.ics` files and stages each message or event in the approval
+  inbox, where it stays unsearchable until it is approved. Consent, paths and
+  captures are written to the audit log, and `upii sources disable <name>` stops
+  further capture. See `docs/demo_ambient_connectors.md`.
 
 - Ingest Word, Excel and PowerPoint files (`.docx`, `.xlsx`, `.pptx`). Install the parsers
   with `pip install "upii[office]"` (python-docx, openpyxl, python-pptx; all local, no
@@ -955,7 +965,8 @@ Deterministic, reproducible, content-addressed ingestion.
 - `docs/phase2_reproducibility_audit.md` — non-determinism audit of the chunker
   and ingest path: seven findings, each with its resolution.
 
-[Unreleased]: https://github.com/maddymaster/UPII/compare/v0.10.1...HEAD
+[Unreleased]: https://github.com/maddymaster/UPII/compare/v0.11.0...HEAD
+[0.11.0]: https://github.com/maddymaster/UPII/compare/v0.10.1...v0.11.0
 [0.10.1]: https://github.com/maddymaster/UPII/compare/v0.10.0...v0.10.1
 [0.10.0]: https://github.com/maddymaster/UPII/compare/v0.9.1...v0.10.0
 [0.9.1]: https://github.com/maddymaster/UPII/compare/v0.9.0...v0.9.1
