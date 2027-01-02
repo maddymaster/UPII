@@ -1,4 +1,4 @@
-"""Email (.mbox, .eml) parser with optional sensitive-data minimisation."""
+"""Parse .mbox and .eml messages and replace likely sensitive patterns in body text."""
 
 import mailbox
 import os

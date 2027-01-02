@@ -46,6 +46,7 @@ class FileSystemSource(Source):
         self._timers_lock = threading.Lock()
 
     def configure(self, config: Dict):
+        """Replace watch_paths and set the polling interval in seconds when the corresponding keys are supplied."""
         if "watch_paths" in config:
             self.watch_paths = config["watch_paths"]
         if "interval" in config:
@@ -55,6 +56,10 @@ class FileSystemSource(Source):
     # -- lifecycle ----------------------------------------------------------
 
     def start(self):
+        """Unless already running, merge configured and feature watch paths and initialize staging.
+
+        Start watchdog with an initial scan or fall back to a daemon polling every five seconds unless interval was set.
+        """
         if self.is_running:
             return
 
@@ -89,6 +94,7 @@ class FileSystemSource(Source):
         logger.info(f"FileSystemSource started (backend={self.backend}).")
 
     def stop(self):
+        """Clear the running flag, cancel pending timers and wait up to two seconds each for the observer and polling thread to exit."""
         self.is_running = False
         # Cancel any pending debounce timers.
         with self._timers_lock:
@@ -369,20 +375,25 @@ class PollingWatcher:
 
     @property
     def watch_paths(self) -> List[str]:
+        """Return the underlying source's live list of watch paths."""
         return self.source.watch_paths
 
     @property
     def is_running(self) -> bool:
+        """Return the source's running flag."""
         return self.source.is_running
 
     @property
     def backend(self) -> Optional[str]:
+        """Return the last selected backend (watchdog or polling), or None before selection. Stopping retains the value."""
         return self.source.backend
 
     def start(self):
+        """Start the underlying filesystem source, which prefers watchdog and falls back to polling."""
         self.source.start()
 
     def stop(self):
+        """Request shutdown of the underlying source and wait for its workers with bounded timeouts."""
         self.source.stop()
 
 

@@ -66,7 +66,7 @@ class EmailSource(Source):
         self.paths: List[str] = []
 
     def configure(self, new_config: Dict[str, Any]):
-        """Merge *new_config* paths onto the existing path list."""
+        """Update configuration. Replace the list with normalized paths if supplied, then append any new entries from path, using absolute paths without duplicates."""
         super().configure(new_config)
         merged = list(self.paths)
         if "paths" in new_config:
@@ -79,12 +79,12 @@ class EmailSource(Source):
         self.config["paths"] = list(self.paths)
 
     def start(self):
-        """Enable email capture."""
+        """Mark this source as running. Explicit capture still requires registry consent."""
         self.is_running = True
         logger.info("EmailSource enabled.")
 
     def stop(self):
-        """Disable email capture."""
+        """Clear the running flag. This does not revoke registry consent or prevent explicit capture."""
         self.is_running = False
         logger.info("EmailSource disabled.")
 
@@ -169,7 +169,7 @@ class CalendarSource(Source):
         self.paths: List[str] = []
 
     def configure(self, new_config: Dict[str, Any]):
-        """Merge *new_config* paths onto the existing path list."""
+        """Update configuration. Replace the list with normalized paths if supplied, then append any new entries from path, using absolute paths without duplicates."""
         super().configure(new_config)
         merged = list(self.paths)
         if "paths" in new_config:
@@ -182,12 +182,12 @@ class CalendarSource(Source):
         self.config["paths"] = list(self.paths)
 
     def start(self):
-        """Enable calendar capture."""
+        """Mark this source as running. Explicit capture still requires registry consent."""
         self.is_running = True
         logger.info("CalendarSource enabled.")
 
     def stop(self):
-        """Disable calendar capture."""
+        """Clear the running flag. This does not revoke registry consent or prevent explicit capture."""
         self.is_running = False
         logger.info("CalendarSource disabled.")
 

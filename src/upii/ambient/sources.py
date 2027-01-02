@@ -1,7 +1,8 @@
-"""Source abstraction and consent-gated registry.
+"""Source abstraction and consent-gated registry for ambient connectors.
 
 Each ambient connector (email, calendar, etc.) implements :class:`Source` and
-registers itself so the inbox can enumerate enabled connectors.
+must be registered manually before the inbox can enumerate it. Call register_connectors
+from cli.py to wire in the real mail and calendar sources.
 """
 
 import abc
@@ -98,7 +99,10 @@ class SourceRegistry:
         stg.log_audit(name, action, details)
 
     def enable(self, name: str):
-        """Enable the named source (start capture) and persist consent state."""
+        """Grant consent, call the source's start hook, attempt to save state and audit the change.
+
+        Unknown names raise ValueError. Save failures are logged.
+        """
         if name not in self.sources:
             raise ValueError(f"Source {name} not found")
 
@@ -109,7 +113,10 @@ class SourceRegistry:
         logger.info(f"Source enabled: {name}")
 
     def disable(self, name: str):
-        """Disable the named source (stop capture) and persist consent state."""
+        """Revoke consent, call the source's stop hook, attempt to save state and audit the change.
+
+        Unknown names raise ValueError. Save failures are logged.
+        """
         if name not in self.sources:
             raise ValueError(f"Source {name} not found")
 

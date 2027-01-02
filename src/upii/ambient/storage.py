@@ -75,6 +75,10 @@ class StagingDB:
         return audit_id
         
     def get_audit_logs(self, limit: int = 50, offset: int = 0) -> List[Dict]:
+        """Return audit rows as dictionaries, newest timestamp first with later inserts first on ties.
+
+        Skip *offset* rows (default 0) and return up to *limit* rows (default 50).
+        """
         conn = sqlite3.connect(self.db_path)
         conn.row_factory = sqlite3.Row
         cursor = conn.cursor()

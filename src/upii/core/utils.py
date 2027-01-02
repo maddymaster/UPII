@@ -1,3 +1,5 @@
+"""Compute SHA-256 hex digests of UTF-8 text."""
+
 import hashlib
 
 def compute_hash(content: str) -> str:

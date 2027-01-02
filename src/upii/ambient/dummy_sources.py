@@ -21,7 +21,7 @@ class BrowserSource(Source):
         self.thread = SafeRunner.run_daemon(self._loop, name="BrowserWatcher")
 
     def stop(self):
-        """Stop the simulated browser-capture daemon loop."""
+        """Signal the daemon to stop without waiting. The current iteration may still capture an event."""
         self.is_running = False
 
     def _loop(self):
@@ -47,9 +47,9 @@ class CalendarSource(Source):
         self.thread = SafeRunner.run_daemon(self._loop, name="CalendarWatcher")
 
     def stop(self):
-        """Stop the simulated calendar-capture daemon loop."""
+        """Signal the daemon to stop without waiting. The current iteration may still capture an event."""
         self.is_running = False
-        
+
     def _loop(self):
         while self.is_running:
             time.sleep(20)

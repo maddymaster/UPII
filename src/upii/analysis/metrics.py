@@ -1,7 +1,6 @@
-"""Local-only usage-metrics collector.
+"""Store latency samples, individual error events and daily counters locally in SQLite.
 
-Latency samples, error counts and daily counters are persisted in SQLite; nothing
-leaves the device.  :meth:`export_anonymized` returns an anonymised summary.
+export_anonymized returns a summary with error counts by category.
 """
 
 import datetime

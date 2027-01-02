@@ -1,8 +1,7 @@
 
-"""The UPII overlay window: a webview-based query interface.
+"""The embedded page calls query and hide_window through pywebview.api.
 
-The :class:`OverlayAPI` object is exposed to the embedded page as ``pywebview.api``;
-everything else in this module is private so the page cannot reach engine internals.
+OverlayAPI keeps the rehydrator, model client and callback private.
 """
 
 import ipaddress
