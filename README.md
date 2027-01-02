@@ -94,7 +94,7 @@ Requires Python 3.10–3.12.
 
 ### From PyPI
 
-PyPI currently ships `0.10.1`, the same version as this repository. `pip install upii` installs that release.
+Run `pip install upii` for the latest compatible release. To install this release specifically, run `pip install upii==0.11.0`.
 
 ```bash
 pip install upii            # or: pipx install upii
@@ -241,14 +241,11 @@ Settings, all read from the environment when the server starts:
 
 | Variable | Effect |
 |---|---|
-| `UPII_API_KEY` | When set, every request must send it as an `X-API-Key` header (`401` otherwise). |
+| `UPII_API_KEY` | `UPII_API_KEY` requires an `X-API-Key` header on UPII application endpoints (401 on failure). FastAPI’s documentation and schema routes remain accessible. |
 | `UPII_ALLOWED_ORIGINS` | Comma-separated origins allowed by CORS, e.g. `http://localhost:3000`. CORS is off otherwise. |
 | `UPII_ALLOWED_HOSTS` | Extra `Host` names to accept beyond `localhost` / `127.0.0.1`; only needed when binding another interface. Other hosts get `400` (DNS-rebinding guard). |
 
-Every request is appended to the local audit trail (the `audit_logs` table in `staging.db`,
-the same trail the approval inbox writes): endpoint, time, status, result count and a
-SHA-256 of the query. The query text, document text and keys are never logged. Errors
-always look like `{"error": "<code>", "detail": "<message>"}`.
+The server attempts to record non-OPTIONS requests that pass the host guard in staging.db, including method, endpoint, status, time and result counts where available. For queries it records HMAC-SHA-256 when the audit key is available. The audit fields omit raw queries, document text and keys. UPII API errors use `error` and `detail`.
 
 The examples below use `U=http://127.0.0.1:8765` and `J='Content-Type: application/json'`;
 add `-H "X-API-Key: $UPII_API_KEY"` when a key is set.

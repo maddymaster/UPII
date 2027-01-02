@@ -14,7 +14,17 @@ Versions remain `0.x` until signed installers ship as `v1.0.0`.
 
 ## [Unreleased]
 
+## [0.11.0] - 2027-01-02
+
+### Breaking changes and upgrade steps
+
+- **No stand-in answers.** When local generation fails because Ollama or its model is unavailable, `upii ask` and `upii write` exit 1 with setup guidance. Python callers of `LocalLLM.generate` and `LocalLLM.answer` should handle `ModelUnavailableError` in place of simulated replies. HTTP `POST /ask` returns 503 `local_model_unavailable` on that failure even with `local_only: false` when the configured provider is local. With `local_only: false` a configured remote provider can still answer. Use `upii ask --no-answer` or HTTP `no_answer: true` for retrieval alone. The overlay and the MCP server find Ollama again once it is started, with no restart.
+- **Re-index existing data.** To refresh dates for unchanged files in an existing index, run `upii ingest ./notes --recursive --force` from your memory folder, replacing `./notes` with the original source directory. Ordinary ingestion skips unchanged files. Old vector rows retain ingest timestamps until rebuilt. Indexes built before this change store the ingest time, and older rows may carry a timezone offset, so the recency signal only reflects document dates after the documents are ingested again.
+- **Ambient sources.** `upii sources list` replaces Running with Paths and drops the simulated browser source. The simulated calendar source becomes a real file connector. Existing consent settings persist. Check `upii sources list` before capture and run `upii sources disable calendar` to revoke earlier consent.
+
 ### Added
+
+- Consent-gated mail and calendar connectors. On a new setup, `email` and `calendar` are disabled. Run `upii sources list`, then `upii sources enable <name> --path <path>` to save consent and paths in `sources.yaml`. Run `upii sources capture` to stage new messages from local `.mbox` and `.eml` files and events from `.ics` files. Staged items remain outside search until approved in `upii inbox`. The audit log records enable and disable actions and the file paths of new captures. `upii sources disable <name>` stops further capture. See [the connector demo](docs/demo_ambient_connectors.md).
 
 - Ingest Word, Excel and PowerPoint files (`.docx`, `.xlsx`, `.pptx`). Install the parsers
   with `pip install "upii[office]"` (python-docx, openpyxl, python-pptx; all local, no
@@ -96,11 +106,6 @@ Versions remain `0.x` until signed installers ship as `v1.0.0`.
   clean folder. `docs/packaging_and_release.md` covers the pipeline, checking downloads and the
   manual signing steps. No signing runs in CI, there is no Intel macOS build, and dependency versions
   are recorded but not locked.
-- **No stand-in answers.** When Ollama is not running, or the model is not installed, `upii ask`
-  and `upii write` print what to start and exit with code 1, and `POST /ask` returns 503
-  `local_model_unavailable` whatever `local_only` says. Before, `upii ask`, `upii write` and
-  `local_only: false` returned a simulated reply. `upii ask --no-answer` works without a model. The
-  overlay and the MCP server find Ollama again once it is started, with no restart.
 - `upii_ask` (MCP) refuses a `min_similarity` outside 0 to 1, as the HTTP API does.
 - Retrieval fusion (D-1): the relational signal is enabled by default at weight 0.15
   (previously 0), and the temporal weight is 0.10 (previously 0.25). Relational scores are
@@ -109,9 +114,6 @@ Versions remain `0.x` until signed installers ship as `v1.0.0`.
   otherwise the file modification time) instead of the ingest time.
 - Document timestamps are stored as naive UTC. Frontmatter dates with a timezone
   (`2026-12-20T10:00:00Z`, `2026-12-21T10:00:00+05:30`) no longer make retrieval fail.
-- **Re-index existing data:** indexes built before this change store the ingest time, and
-  older rows may carry a timezone offset, so the recency signal only reflects document
-  dates after the documents are ingested again.
 - Added the `eval/fusion/` benchmark (198 synthetic documents, 120 queries, 40 dev /
   80 held-out test) and `eval/run_fusion_eval.py`. Recency in that eval is scored against
   the benchmark anchor date (2026-12-30), so its results do not drift over time.
@@ -998,7 +1000,8 @@ Deterministic, reproducible, content-addressed ingestion.
 - `docs/phase2_reproducibility_audit.md` — non-determinism audit of the chunker
   and ingest path: seven findings, each with its resolution.
 
-[Unreleased]: https://github.com/maddymaster/UPII/compare/v0.10.1...HEAD
+[Unreleased]: https://github.com/maddymaster/UPII/compare/v0.11.0...HEAD
+[0.11.0]: https://github.com/maddymaster/UPII/compare/v0.10.1...v0.11.0
 [0.10.1]: https://github.com/maddymaster/UPII/compare/v0.10.0...v0.10.1
 [0.10.0]: https://github.com/maddymaster/UPII/compare/v0.9.1...v0.10.0
 [0.9.1]: https://github.com/maddymaster/UPII/compare/v0.9.0...v0.9.1
