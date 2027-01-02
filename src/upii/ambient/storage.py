@@ -1,3 +1,8 @@
+"""Staging database for the consent-gated ambient inbox.
+
+Tables: events, staging_docs, audit_logs — all created on first init.
+"""
+
 import sqlite3
 import json
 import uuid
@@ -70,6 +75,10 @@ class StagingDB:
         return audit_id
         
     def get_audit_logs(self, limit: int = 50, offset: int = 0) -> List[Dict]:
+        """Return audit rows as dictionaries, newest timestamp first with later inserts first on ties.
+
+        Skip *offset* rows (default 0) and return up to *limit* rows (default 50).
+        """
         conn = sqlite3.connect(self.db_path)
         conn.row_factory = sqlite3.Row
         cursor = conn.cursor()
@@ -138,6 +147,7 @@ class StagingDB:
         return event_id, staging_id
 
     def get_pending_events(self) -> List[Dict]:
+        """Return all events with ``status = 'pending'``, newest first."""
         conn = sqlite3.connect(self.db_path)
         conn.row_factory = sqlite3.Row
         cursor = conn.cursor()
@@ -173,6 +183,7 @@ class StagingDB:
         return dict(row) if row else None
 
     def update_event_status(self, event_id: str, status: str):
+        """Update the ``status`` of the event identified by *event_id*."""
         conn = sqlite3.connect(self.db_path)
         cursor = conn.cursor()
         cursor.execute("UPDATE events SET status = ? WHERE event_id = ?", (status, event_id))
@@ -180,6 +191,7 @@ class StagingDB:
         conn.close()
 
     def update_staging_status(self, staging_id: str, status: str):
+        """Update the ``status`` of the staging document identified by *staging_id*."""
         conn = sqlite3.connect(self.db_path)
         cursor = conn.cursor()
         cursor.execute("UPDATE staging_docs SET status = ? WHERE staging_id = ?", (status, staging_id))

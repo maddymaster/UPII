@@ -1,3 +1,8 @@
+"""Store latency samples, individual error events and daily counters locally in SQLite.
+
+export_anonymized returns a summary with error counts by category.
+"""
+
 import datetime
 import math
 import os
