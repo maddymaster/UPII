@@ -1,3 +1,9 @@
+"""Command-line interface for the UPII engine.
+
+Exposes ``upii`` as a Typer app with subcommands for ingestion, search, ask,
+health checks, MCP server management, knowledge-graph rendering, and doctor-style
+diagnostics. All output is structured (JSON when ``--json``) or human-readable.
+"""
 from typing import List, Optional
 import typer
 import uuid

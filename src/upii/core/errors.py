@@ -1,3 +1,11 @@
+"""Custom exception hierarchy for the UPII engine.
+
+``UPIIError`` is the root; all specific errors inherit from it so callers
+can catch everything with one ``except UPIIError:`` block without masking
+built-in exceptions like :exc:`OSError` or :exc:`ImportError`.
+"""
+
+
 class UPIIError(Exception):
     """Base class for all UPII exceptions."""
     pass

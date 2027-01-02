@@ -18,6 +18,12 @@ def _default_embed(texts: list[str]) -> np.ndarray:
 
 
 class VectorBackend(BaseBackend):
+    """Plain cosine-similarity vector search over raw turn embeddings.
+
+    Uses upii's all-MiniLM-L6-v2 embedder; the difference from the ``upii`` backend is
+    what upii adds beyond embedding (chunking, fusion, abstention threshold).
+    """
+
     name = "vector"
 
     def __init__(self, embed=None) -> None:
@@ -45,6 +51,7 @@ class VectorBackend(BaseBackend):
         ]
 
     async def delete_user(self, user_id: str) -> bool:
+        """Remove *user_id*'s vectors and call the parent's ``delete_user``."""
         self.vectors.pop(user_id, None)
         return await super().delete_user(user_id)
 

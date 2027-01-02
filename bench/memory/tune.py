@@ -67,10 +67,12 @@ _DIA = re.compile(r"D\d+:\d+")
 
 
 def norm(text: str) -> str:
+    """Normalize whitespace in *text*: collapse runs to single space, strip ends."""
     return _WS.sub(" ", text or "").strip()
 
 
 def label(threshold: float | None) -> str:
+    """The human-readable label for a threshold candidate: ``'none'`` or ``'X.XX'``."""
     return "none" if threshold is None else f"{threshold:.2f}"
 
 
@@ -151,6 +153,7 @@ def select(agg: dict, candidates, budget: int = SELECTION_BUDGET,
 
 
 def write_outputs(out_dir: str, log: dict, records: list[dict]) -> str:
+    """Write tuning_log.json, per_question.json and TUNING.md to *out_dir*; return the MD path."""
     with open(os.path.join(out_dir, "tuning_log.json"), "w", encoding="utf-8") as f:
         json.dump(log, f, indent=2, sort_keys=True)
         f.write("\n")
@@ -210,6 +213,7 @@ def write_outputs(out_dir: str, log: dict, records: list[dict]) -> str:
 
 
 async def tune(args) -> dict:
+    """Tune upii's similarity threshold on dev conversations and return the tuning log."""
     runner.require_clean_tree()
     lock = fetch.load_lock()
     if fetch.harness_commit(fetch.HARNESS_DIR) != lock["harness"]["commit"]:
@@ -309,6 +313,7 @@ async def tune(args) -> dict:
 
 
 def parse_args(argv=None):
+    """Parse CLI arguments for threshold tuning; return an argparse.Namespace."""
     argv = list(sys.argv[1:] if argv is None else argv)
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--name", required=True, help="results folder name under bench/memory/results/")
@@ -328,6 +333,7 @@ def parse_args(argv=None):
 
 
 def main(argv=None) -> int:
+    """CLI entry point: tune the threshold and return 0."""
     asyncio.run(tune(parse_args(argv)))
     return 0
 

@@ -30,9 +30,25 @@ from . import BaseBackend
 
 
 class UpiiBackend(BaseBackend):
+    """Benchmark backend that uses the production upii ingestion + search path.
+
+    Each user gets its own temporary SQLite + LanceDB store. Turns are buffered per
+    session and flushed (via ``prepare`` or the first ``_search``) through
+    RecursiveChunker → MiniLM embeddings → production ingest_document → SearchEngine.search.
+    """
+
     name = "upii"
 
     def __init__(self, root: str | None = None, min_similarity: float | None = None, **_: Any) -> None:
+        """Create a UpiiBackend backed by a temporary upii store.
+
+        Parameters
+        ----------
+        root : str, optional
+            Existing directory to reuse as the store; creates a temp dir if None.
+        min_similarity : float, optional
+            Minimum similarity threshold for search abstention; None means no threshold.
+        """
         super().__init__()
         self.root = root or tempfile.mkdtemp(prefix="upii-bench-")
         self._own_root = root is None

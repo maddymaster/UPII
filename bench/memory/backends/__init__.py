@@ -43,9 +43,11 @@ class BaseBackend:
         await self.close()
 
     async def close(self) -> None:
+        """Close the backend, releasing any resources. Subclasses may override."""
         return None
 
     async def get_user_profile(self, user_id: str) -> None:
+        """Return the stored profile dict for *user_id*, or ``None``."""
         return None
 
     def prepare(self, user_id: str) -> None:
@@ -67,14 +69,17 @@ class BaseBackend:
         return new
 
     async def add(self, messages: list[dict], user_id: str, timestamp=None, **_: Any) -> dict:
+        """Store *messages* for *user_id*; delegates to :meth:`_add` after dedup."""
         new = self._record(messages, user_id, timestamp)
         self._add(user_id, new)
         return {"results": [{"memory": t["text"], "event": "ADD"} for t in new]}
 
     async def search(self, query: str, user_id: str, top_k: int = 200, **_: Any) -> list[dict]:
+        """Return up to *top_k* matching memories for *user_id*, sorted by score."""
         return self._search(query, user_id, top_k)
 
     async def delete_user(self, user_id: str) -> bool:
+        """Remove all stored turns for *user_id*. Always returns ``True``."""
         self.turns.pop(user_id, None)
         return True
 
@@ -86,6 +91,7 @@ class BaseBackend:
 
 
 def make_backend(name: str, **kwargs: Any) -> BaseBackend:
+    """Factory: return a :class:`BaseBackend` subclass instance named *name*."""
     if name == "full_history":
         from .full_history import FullHistoryBackend
         return FullHistoryBackend()

@@ -1,3 +1,14 @@
+"""Local inference provider for UPII.
+
+Wraps Ollama (the default) and an optional remote Gemini endpoint behind a
+deterministic, mock-fallback interface.  The :class:`LocalLLM` class is the
+public entry point; its :meth:`~LocalLLM.answer` method returns a structured
+:class:`Answer` with a reliable abstention flag and citation indices.
+
+Constants ``NOT_FOUND_TOKEN``, ``NOT_FOUND_VARIANT_RE`` and ``REASK_UNCITED``
+control when an answer counts as "not found" and whether an uncited answer is
+asked once more — configurable by environment before import.
+"""
 import ollama
 import json
 import os
@@ -67,6 +78,7 @@ class Usage:
     estimated: bool
 
     def to_dict(self) -> Dict:
+        """Serialize usage counts and metadata as a plain dict for JSON output."""
         return {"input_tokens": self.input_tokens, "output_tokens": self.output_tokens,
                 "latency_ms": self.latency_ms, "model": self.model, "estimated": self.estimated}
 
@@ -241,6 +253,7 @@ class LocalLLM:
             return f"Connection Failed: {e}"
 
     def generate(self, prompt: str) -> str:
+        """Model-generated text for *prompt*; raises when no model is available."""
         return self._generate_with_usage(prompt)[0]
 
     def _generate_with_usage(self, prompt: str) -> Tuple[str, Usage]:

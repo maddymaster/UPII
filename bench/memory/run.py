@@ -109,6 +109,7 @@ BACKEND_MAX_SPEND_USD = {"mem0_oss": 24.0}
 
 
 def default_cap(backend: str) -> float:
+    """Default spend cap (USD) for *backend*: US$24 for mem0_oss, US$15 for all others."""
     return BACKEND_MAX_SPEND_USD.get(backend, DEFAULT_MAX_SPEND_USD)
 
 
@@ -118,6 +119,10 @@ class BudgetExceeded(BaseException):
 
 
 def price_for(model: str):
+    """Return (price_per_1M_input, price_per_1M_output) for *model*, or None if unlisted.
+
+    Matches by exact name or prefix (e.g. ``"gpt-4o-mini-pro"`` → gpt-4o-mini prices).
+    """
     for name, price in PRICES_PER_M.items():
         if model == name or model.startswith(name + "-"):
             return price
@@ -165,15 +170,30 @@ class Spend:
 
     @property
     def usd(self) -> float:
+        """Total estimated spend (guarded + untracked) in USD."""
         return self.data["usd"] + self.data["untracked_usd"]
 
     def check(self) -> None:
+        """Raise ``BudgetExceeded`` if total spend has reached or exceeded the cap."""
         with self.lock:
             usd = self.usd
         if usd >= self.cap:
             raise BudgetExceeded(f"estimated spend ${usd:.4f} reached the cap ${self.cap:.2f}")
 
     def add(self, model: str, input_tokens: int, output_tokens: int, kind: str = "harness") -> None:
+        """Record one API call's token usage and estimated cost.
+
+        Parameters
+        ----------
+        model : str
+            Model name; looked up in ``PRICES_PER_M`` for pricing.
+        input_tokens : int
+            Number of prompt/input tokens.
+        output_tokens : int
+            Number of completion/output tokens.
+        kind : str
+            Either ``"harness"`` (benchmark calls) or ``"extraction"`` (Mem0 extraction).
+        """
         p_in, p_out = price_for(model)
         usd = input_tokens * p_in / 1e6 + output_tokens * p_out / 1e6
         with self.lock:
@@ -186,6 +206,7 @@ class Spend:
             self.save()
 
     def save(self) -> None:
+        """Atomically write the current spend data to ``self.path`` via a temp file."""
         with self.lock:
             tmp = self.path + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
@@ -193,6 +214,7 @@ class Spend:
             os.replace(tmp, self.path)
 
     def line(self) -> str:
+        """A human-readable string of current spend and cap, e.g. ``spend $0.1234 of $15.00``."""
         return f"spend ${self.usd:.4f} of ${self.cap:.2f}"
 
 
@@ -211,11 +233,25 @@ def call_tokens(resp, kw: dict) -> tuple[int, int]:
 
 def guard_extraction(create, model: str):
     """Wrap mem0's synchronous ``chat.completions.create`` so the spend guard counts and caps
+
     Mem0's extraction calls, like the harness's own calls (see ``make_llm``).
 
     Checks the cap before each call (never starts one over the cap) and after it. The stop
     is ``BudgetExceeded``, a BaseException: mem0 and the backend catch ``Exception`` only, so
-    it reaches the run and stops it."""
+    it reaches the run and stops it.
+
+    Parameters
+    ----------
+    create : callable
+        The original ``chat.completions.create`` method from mem0's LLM client.
+    model : str
+        The paid model name; must be in ``PRICES_PER_M`` or an error is raised.
+
+    Returns
+    -------
+    callable
+        A guarded wrapper that counts tokens and spend for every call.
+    """
     if price_for(model) is None:
         raise SystemExit(f"no price for {model} in PRICES_PER_M; refusing to call a paid API unguarded")
 
@@ -248,6 +284,7 @@ class AnswerTokens:
                 self.tokens = list(json.load(f).get("prompt_tokens", []))
 
     def add(self, prompt_tokens: int) -> None:
+        """Record *prompt_tokens* and (if ``self.path`` is set) append to the JSON file."""
         self.tokens.append(int(prompt_tokens))
         if not self.path:
             return
@@ -257,6 +294,7 @@ class AnswerTokens:
         os.replace(tmp, self.path)
 
     def stats(self) -> dict | None:
+        """Compute answer-prompt-token statistics (n, mean, p50, p95) or None if empty."""
         if not self.tokens:
             return None
         t = sorted(self.tokens)
@@ -266,14 +304,17 @@ class AnswerTokens:
 
 # -- models ---------------------------------------------------------------------
 def resolve_url(url: str) -> str:
+    """Convert ``'openai'`` to the OpenAI base URL; pass through everything else unchanged."""
     return OPENAI_URL if url == "openai" else url
 
 
 def is_ollama(url: str) -> bool:
+    """True when *url* does not contain ``'api.openai.com'`` (heuristic for Ollama vs OpenAI)."""
     return "api.openai.com" not in url
 
 
 def ollama_root(url: str) -> str:
+    """Strip the ``/v1`` suffix from an Ollama URL; fall back to the URL itself."""
     return url[:-3] if url.rstrip("/").endswith("/v1") else url.rstrip("/")
 
 
@@ -420,6 +461,7 @@ def strict(client, context_length: int | None = None):
 
 # -- environment record ---------------------------------------------------------
 def git_commit(path: str) -> str | None:
+    """Return the HEAD commit SHA for *path*, or None on failure."""
     try:
         return subprocess.run(["git", "rev-parse", "HEAD"], cwd=path, check=True,
                               capture_output=True, text=True).stdout.strip()
@@ -428,6 +470,7 @@ def git_commit(path: str) -> str | None:
 
 
 def git_dirty(path: str) -> bool:
+    """True if ``src/`` or ``bench/memory/`` has uncommitted/untracked changes in *path*."""
     try:
         out = subprocess.run(["git", "status", "--porcelain", "--", "src", "bench/memory"],
                              cwd=path, check=True, capture_output=True, text=True).stdout
@@ -448,7 +491,7 @@ def require_clean_tree() -> None:
 
 
 def split_of(conversations) -> str:
-    """'dev', 'test' or 'mixed' for a list of LoCoMo conversation indices."""
+    """Return ``'dev'``, ``'test'`` or ``'mixed'`` for a list of LoCoMo conversation indices."""
     ids = {int(c) for c in conversations}
     if ids and ids <= set(DEV_CONVERSATIONS):
         return "dev"
@@ -458,18 +501,32 @@ def split_of(conversations) -> str:
 
 
 def package_versions() -> dict:
+    """Return a mapping of installed package name → version for key benchmark dependencies.
+
+    Checks openai, aiohttp, pydantic, tiktoken, mem0ai, qdrant-client,
+    sentence-transformers, torch, lancedb, and numpy.
+    """
     out = {}
-    for p in ("openai", "aiohttp", "pydantic", "tiktoken", "mem0ai", "qdrant-client",
-              "sentence-transformers", "torch", "lancedb", "numpy"):
-        try:
-            out[p] = importlib_metadata.version(p)
-        except importlib_metadata.PackageNotFoundError:
-            pass
-    return out
 
 
 # -- context budgets and cells --------------------------------------------------------
 _ENCODER = None
+
+
+def token_counter():
+    """Create a ``len(text)`` → token-count function using tiktoken with the benchmark's tokenizer.
+
+    The encoder is loaded once (global cache) and reused for every backend's memory blocks.
+    """
+    global _ENCODER
+    if _ENCODER is None:
+        import tiktoken
+        _ENCODER = tiktoken.get_encoding(TOKENIZER)
+    enc = _ENCODER
+    return lambda text: len(enc.encode(text, disallowed_special=()))
+
+
+# -- context budgets and cells --------------------------------------------------------
 
 
 def token_counter():
@@ -525,6 +582,7 @@ def _block_fn(render, template_with_sentinel: str):
 
 
 def locomo_block_fn(question: str, reference_date: str | None):
+    """Return a ``(items) -> memory block`` function for the LoCoMo answer prompt."""
     from benchmarks.locomo import prompts as P
     render = lambda items: P.get_answer_generation_prompt(question, items,
                                                           reference_date=reference_date,
@@ -535,6 +593,7 @@ def locomo_block_fn(question: str, reference_date: str | None):
 
 
 def longmemeval_block_fn(question: str, question_date_human: str):
+    """Return a ``(items) -> memory block`` function for the LongMemEval answer prompt."""
     from benchmarks.longmemeval import prompts as MP
     render = lambda items: MP.get_answer_generation_prompt(
         question=question, search_results=sorted(items, key=lambda x: x.get("created_at") or ""),
@@ -636,6 +695,7 @@ async def locomo_question(L, args, qa, qi, ci, user_id, backend, answerer, judge
 
 async def longmemeval_question(M, args, q, user_id, backend, answerer, judge, timer, tokens,
                                count=None) -> dict:
+    """One LongMemEval question: one timed search, then the harness's own answer and judge code."""
     count = count or token_counter()
     raw, formatted, ms = await _timed_search(backend, q["question"], user_id, args.top_k)
     qdate = M.parse_longmemeval_date_human(q["question_date"]) if q.get("question_date") else ""
@@ -661,6 +721,10 @@ def _progress(r: dict) -> str:
 # -- LoCoMo -----------------------------------------------------------------------
 async def run_locomo(args, backend, answerer, judge, raw_dir: str, run_id: str,
                      timer, tokens, store_build: list) -> list[dict]:
+    """Run one LoCoMo benchmark configuration over the configured conversations.
+
+    Returns a list of per-question result dicts written to raw/.
+    """
     from benchmarks.common.utils import GracefulShutdown, save_result_json
     from benchmarks.locomo import prompts as P
     from benchmarks.locomo import run as L
@@ -715,6 +779,10 @@ async def run_locomo(args, backend, answerer, judge, raw_dir: str, run_id: str,
 # -- LongMemEval -------------------------------------------------------------------
 async def run_longmemeval(args, backend, answerer, judge, raw_dir: str, run_id: str,
                           timer, tokens, store_build: list) -> list[dict]:
+    """Run one LongMemEval benchmark configuration over the configured questions.
+
+    Returns a list of per-question result dicts written to raw/.
+    """
     from benchmarks.common.utils import GracefulShutdown, save_result_json
     from benchmarks.longmemeval import run as M
 
@@ -763,6 +831,7 @@ def cell_metrics(benchmark: str, results: list[dict], cells: list[str]) -> dict:
 
 # -- latency and load -----------------------------------------------------------------
 def percentiles(values) -> dict | None:
+    """Compute p50, p95 and mean of *values*, returning ``None`` when empty."""
     v = sorted(x for x in values if x is not None)
     if not v:
         return None
@@ -779,6 +848,7 @@ def load_average() -> list[float] | None:
 
 
 def latency_summary(results: list[dict], store_build: list) -> dict:
+    """Aggregate retrieval, answer-call and store-build latencies as percentile dicts."""
     cells = [c for r in results for c in (r.get("cutoff_results") or {}).values()]
     return {"retrieval_ms": percentiles(r.get("retrieval_ms") for r in results),
             "answer_call_ms": percentiles(c.get("answer_ms") for c in cells),
@@ -786,6 +856,7 @@ def latency_summary(results: list[dict], store_build: list) -> dict:
 
 
 def cell_summary(results: list[dict], cells: list[str]) -> dict:
+    """Compute answer-prompt-token, memory-token and memory-count stats per cell label."""
     out = {}
     for label in cells:
         cs = [(r.get("cutoff_results") or {}).get(label) or {} for r in results]
@@ -835,12 +906,14 @@ def run_history_lines(s: dict) -> list:
 
 
 def split_line(s: dict) -> str:
+    """A single-line description of the dev/test split used for this run."""
     if s.get("benchmark") != "locomo":
         return "Split: none (the pre-registered split is for LoCoMo)."
     return f"Split: {SPLIT_LABELS.get(s.get('split'), 'not recorded')}."
 
 
 def write_report(out_dir: str, summary: dict) -> str:
+    """Write REPORT.md and summary.json to *out_dir*; return the REPORT path."""
     with open(os.path.join(out_dir, "summary.json"), "w", encoding="utf-8") as f:
         json.dump(summary, f, indent=2, sort_keys=True)
         f.write("\n")
@@ -920,6 +993,7 @@ def write_report(out_dir: str, summary: dict) -> str:
 
 # -- arguments ------------------------------------------------------------------------
 def parse_args(argv=None):
+    """Parse and validate CLI arguments; return an argparse.Namespace with defaults filled in."""
     argv = list(sys.argv[1:] if argv is None else argv)
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--benchmark", choices=["locomo", "longmemeval"], default="locomo")
@@ -1101,6 +1175,7 @@ def slice_spend(root: str, slugs: list[str]) -> dict:
 
 
 def remaining_cap(cap: float, spend: dict) -> float:
+    """Remaining budget: *cap* minus the sum of all configuration spends."""
     return round(cap - sum(spend.values()), 4)
 
 
@@ -1113,6 +1188,7 @@ def slice_cap(slug: str, left: float) -> float:
 
 
 def print_slice_spend(spend: dict, cap: float) -> None:
+    """Print per-configuration estimated spend and the total against the slice cap."""
     print("slice spend per configuration (estimated from list prices):")
     for slug, usd in spend.items():
         print(f"  {slug:<20} ${usd:.4f}")
@@ -1120,6 +1196,7 @@ def print_slice_spend(spend: dict, cap: float) -> None:
 
 
 async def run_slice(args) -> dict:
+    """Run the pre-flight slice: one conversation for every configuration under *args.max_spend_usd*."""
     require_clean_tree()
     root = os.path.join(HERE, "results", args.name)
     plan = slice_plan(args)
@@ -1151,6 +1228,7 @@ async def run_slice(args) -> dict:
 
 # -- main -------------------------------------------------------------------------------
 async def amain(args) -> dict:
+    """Run one benchmark configuration end-to-end and return the summary dict."""
     require_clean_tree()
     lock = fetch.load_lock()
     harness_dir = fetch.HARNESS_DIR
@@ -1240,6 +1318,7 @@ async def amain(args) -> dict:
 
 
 def main(argv=None) -> int:
+    """CLI entry point: parse args, run the slice or a single benchmark, return an exit code."""
     logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
     args = parse_args(argv)
     try:

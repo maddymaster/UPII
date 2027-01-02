@@ -66,6 +66,10 @@ EST_OUTPUT_TOKENS = 60  # one-sentence reason plus {"label": ...}
 
 
 def load_answers(raw_dir: str, cutoff: str | None = None) -> list[dict]:
+    """Load saved answers from *raw_dir*, one dict per question.
+
+    If *cutoff* is given, filter to that cell; otherwise use the first available cell.
+    """
     rows = []
     for path in sorted(glob.glob(os.path.join(raw_dir, "*.json"))):
         with open(path, encoding="utf-8") as f:
@@ -83,6 +87,7 @@ def load_answers(raw_dir: str, cutoff: str | None = None) -> list[dict]:
 
 
 def judge_message(prompt: str, row: dict) -> str:
+    """Format the Mem0 paper's judge prompt with *row*'s question, gold and generated answer."""
     return prompt.format(question=row["question"], gold_answer=row["gold"], generated_answer=row["answer"])
 
 
@@ -103,6 +108,7 @@ def parse_label(text: str) -> str | None:
 
 
 def estimate(rows: list[dict], prompt: str, model: str) -> dict:
+    """Estimate the paid-API cost of grading *rows* with *model* (chars-per-token heuristic)."""
     chars = sum(len(judge_message(prompt, r)) for r in rows)
     n_in = int(chars / CHARS_PER_TOKEN_GPT)
     n_out = EST_OUTPUT_TOKENS * len(rows)
@@ -113,6 +119,7 @@ def estimate(rows: list[dict], prompt: str, model: str) -> dict:
 
 
 def score(grades: list[dict]) -> dict:
+    """Compute overall and per-category accuracy from *grades* (list of ``{verdict, category}``)."""
     by_cat: dict[str, list[int]] = {}
     for g in grades:
         by_cat.setdefault(g["category"], []).append(g["verdict"] == "CORRECT")
@@ -138,6 +145,7 @@ def write_sample(rows: list[dict], n: int, seed: int, path: str) -> list[dict]:
 
 
 async def regrade(rows, prompt, model, url, out_dir, concurrency=8):
+    """Grade *rows* with the Mem0 paper's judge prompt concurrently; return graded dicts."""
     import openai
     paid = not runner.is_ollama(url)
     key = os.environ.get("OPENAI_API_KEY") if paid else "ollama"
@@ -197,6 +205,7 @@ async def regrade(rows, prompt, model, url, out_dir, concurrency=8):
 
 
 def main(argv=None) -> int:
+    """CLI entry point: load saved answers, optionally re-grade with the Mem0 paper judge."""
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--run", required=True, help="results folder of a finished run")
     ap.add_argument("--prompt", default="mem0-paper", choices=sorted(PROMPTS))

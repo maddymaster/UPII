@@ -55,6 +55,24 @@ LIBRARY_FIXED = {"recent_messages_m": 10, "similar_memories_s": 10}
 
 def mem0_config(path: str, llm_model: str, ollama_url: str | None = None, *,
                 provider: str = "ollama") -> dict:
+    """Build the configuration dictionary that ``mem0.Memory.from_config()`` expects.
+
+    Parameters
+    ----------
+    path : str
+        Directory to hold the Qdrant database and history SQLite file.
+    llm_model : str
+        LLM model name (e.g. ``"qwen3.8:27b"`` or ``"gpt-4o-mini"``).
+    ollama_url : str, optional
+        Base URL of the local Ollama instance. Used only when *provider* is ``"ollama"``.
+    provider : str
+        Either ``"ollama"`` or ``"openai"``.
+
+    Returns
+    -------
+    dict
+        Full mem0 configuration including LLM, embedder, vector store and history DB paths.
+    """
     if provider == "ollama":
         llm = {"provider": "ollama",
                "config": {"model": llm_model, "ollama_base_url": ollama_url, "temperature": 0}}
@@ -84,11 +102,33 @@ def _mem0_version() -> str | None:
 
 
 class Mem0OSSBackend:
+    """Mem0 OSS backend that runs the mem0ai library in-process with a local Ollama model or OpenAI extraction.
+
+    Uses sentence-transformers/all-MiniLM-L6-v2 embeddings, on-disk Qdrant storage,
+    and optionally wraps OpenAI chat.completions.create calls for spend tracking.
+    """
+
     name = "mem0_oss"
 
     def __init__(self, llm_model: str | None = None, ollama_url: str = "http://127.0.0.1:11434",
                  memory: Any = None, llm_provider: str = "ollama",
                  wrap_create: Callable[[Callable], Callable] | None = None, **_: Any) -> None:
+        """Create a Mem0 OSS backend backed by the mem0ai library in-process.
+
+        Parameters
+        ----------
+        llm_model : str, optional
+            LLM model name; falls back to default based on provider.
+        ollama_url : str
+            Ollama base URL when *llm_provider* is ``"ollama"``.
+        memory : Memory, optional
+            Pre-constructed mem0.Memory instance for testing/diagnosis.
+        llm_provider : str
+            Either ``"ollama"`` (local) or ``"openai"`` (extraction via OpenAI).
+        wrap_create : callable, optional
+            Wrapper around the OpenAI client's ``chat.completions.create`` so the
+            run's spend guard counts every extraction call. Required when provider is ``"openai"``.
+        """
         if llm_model is None:
             llm_model = DEFAULT_OPENAI_LLM if llm_provider == "openai" else DEFAULT_LOCAL_LLM
         if llm_provider == "openai":
@@ -129,12 +169,56 @@ class Mem0OSSBackend:
         await self.close()
 
     async def close(self) -> None:
+        """Clean up the temporary Qdrant directory created for this backend instance."""
         shutil.rmtree(self.root, ignore_errors=True)
 
     async def get_user_profile(self, user_id: str) -> None:
-        return None
+        """Return the stored profile for *user_id*, or None if no profile exists.
+
+        Mem0 OSS does not expose a profile API; returns None as a placeholder.
+        """
 
     async def add(self, messages: list[dict], user_id: str, timestamp=None, **_: Any) -> dict | None:
+        """Add *messages* to the mem0 store for *user_id*, with session-date tagging.
+
+        Parameters
+        ----------
+        messages : list of dict
+            List of message dicts with ``"role"`` and ``"content"`` keys.
+        user_id : str
+            The user whose memory is being extended.
+        timestamp : int, optional
+            Epoch timestamp; used to tag messages with session date (YYYY-MM-DD).
+
+        Returns
+        -------
+        dict or None
+            Extracted memories, or None on error (including budget-exceeded stops).
+        """
+
+    async def search(self, query: str, user_id: str, top_k: int = 200, **_: Any) -> list[dict]:
+        """Search mem0 memory store for *query* belonging to *user_id*.
+
+        Parameters
+        ----------
+        query : str
+            Text query to search against the stored memories.
+        user_id : str
+            Filter results to this user's memories only.
+        top_k : int
+            Maximum number of results to return.
+
+        Returns
+        -------
+        list of dict
+            Memory results with ``id``, ``memory``, ``score`` and ``created_at`` keys.
+        """
+
+    async def delete_user(self, user_id: str) -> bool:
+        """Delete all stored memories for *user_id* from the Qdrant store and history DB.
+
+        Returns True on success; raises on error.
+        """
         # The OSS SDK rejects ``timestamp``; the session date goes into the text (so
         # extracted facts can carry it) and into metadata (so search can return it).
         created = iso_at(timestamp)

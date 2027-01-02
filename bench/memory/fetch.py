@@ -29,11 +29,13 @@ DATA_DIR = os.path.join(CACHE, "datasets")
 
 
 def load_lock(path: str = LOCK_PATH) -> dict:
+    """Parse and return the HARNESS.lock configuration."""
     with open(path, encoding="utf-8") as f:
         return json.load(f)
 
 
 def sha256_file(path: str) -> str:
+    """Return the hex SHA-256 digest of *path*, read in 1 MiB chunks."""
     h = hashlib.sha256()
     with open(path, "rb") as f:
         for block in iter(lambda: f.read(1 << 20), b""):
@@ -54,6 +56,7 @@ def harness_commit(harness_dir: str = HARNESS_DIR) -> str | None:
 
 
 def fetch_harness(lock: dict, harness_dir: str = HARNESS_DIR) -> str:
+    """Clone or update the benchmark harness to the exact commit in *lock*; return its HEAD."""
     want = lock["harness"]["commit"]
     if harness_commit(harness_dir) is None:
         os.makedirs(os.path.dirname(harness_dir), exist_ok=True)
@@ -82,6 +85,7 @@ def verify_dataset(name: str, lock: dict, data_dir: str = DATA_DIR) -> str:
 
 
 def fetch_dataset(name: str, lock: dict, data_dir: str = DATA_DIR) -> str:
+    """Download the named dataset from its pinned URL if missing; verify SHA-256."""
     spec = lock["datasets"][name]
     path = os.path.join(data_dir, spec["file"])
     try:
@@ -101,6 +105,7 @@ def fetch_dataset(name: str, lock: dict, data_dir: str = DATA_DIR) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """CLI entry point: fetch the pinned harness and dataset(s) into cache."""
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--longmemeval", action="store_true", help="also fetch LongMemEval-S (277 MB)")
     args = ap.parse_args(argv)

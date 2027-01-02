@@ -1,3 +1,13 @@
+"""Ingestion loaders for UPII.
+
+``LocalLoader`` reads files (PDF, text, Markdown, mbox) and Office Open XML
+documents (docx, xlsx, pptx — optional ``upii[office]`` extra) into :class:`Document`
+objects.  File hashing uses SHA-256; Office parsing is local and deterministic.
+
+The module-level :func:`extract_office` function validates the file package before
+delegating to format-specific extractors. Unsupported or corrupted files produce
+named errors via :attr:`LocalLoader.errors`.
+"""
 import os
 import re
 import hashlib
@@ -76,6 +86,7 @@ class LocalLoader:
         logger.log(level, "%s: %s", path, message)
 
     def compute_file_hash(self, path: str) -> str:
+        """SHA-256 hex digest of the file at *path*, read in 64 KiB chunks."""
         sha256 = hashlib.sha256()
         try:
             with open(path, 'rb') as f:
@@ -89,6 +100,15 @@ class LocalLoader:
             raise IngestionError(f"Failed to read file for hashing {path}: {e}")
 
     def load(self, path: str) -> Generator[Document, None, None]:
+        """Yield :class:`Document` objects for every readable item at *path*.
+
+        When *path* is a directory, walks it in sorted order and yields one
+        document per file.  Mailbox (``.mbox``) messages are yielded as separate
+        documents with virtual paths; supported Office formats that cannot be read
+        are recorded in :attr:`errors` and silently skipped.
+
+        Errors for this invocation are reset to ``[]`` at the start.
+        """
         self.errors = []
         if not os.path.exists(path):
             logger.error(f"Path not found: {path}")
