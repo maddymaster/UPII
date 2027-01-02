@@ -130,24 +130,36 @@ Versions remain `0.x` until signed installers ship as `v1.0.0`.
   file's old text in memory. Ingesting such a file again also clears old text left by
   earlier versions.
 - Removing or editing one of several files with identical content no longer removes that
-  content from memory while another copy still holds the same bytes on disk. Each copy
-  is recorded with its own path, file type and first ingest time, and a copy that takes
-  over is listed and filtered (for example by MCP source filters) with its own type.
-  The other copies are checked on disk only when a file lets go of its content: when it
-  is ingested again with different content, or removed with `remove_document` from
-  Python. Ingesting unchanged files, and deleting a file on disk, do not run the check.
-  A copy is dropped only when its folder can be read and the file is gone, is not a
-  regular file, or holds other bytes. If the folder is missing or cannot be read (an
-  unmounted drive, a permission error), the copy is kept and a warning is logged, so a
-  copy whose whole folder was deleted stays searchable until it is removed. Connector
-  items (email messages, calendar events) are not files and are kept. Copies ingested
-  before this change are recorded the next time they are ingested; when a store from an
-  earlier version is first opened, each document's own path is recorded, with the file
-  type the earlier version stored, in the same transaction that creates the table.
-  Known limits: a deleted file whose name contains `#` (for example `b#1.txt`) is taken
-  for a connector item and stays searchable; removing a symbolic link can leave the file
-  it pointed to listed with the link's file type; wrong file types recorded by a forced
-  ingest on an earlier version are carried over when the store is upgraded.
+  content from memory while another copy still holds the same bytes on disk, within the
+  limits below. Each copy is recorded with its own path, file type and first ingest time.
+  Listings and filters (for example MCP source filters) use the recorded path and type of
+  the stored document until a path is released; a copy that then takes over is listed
+  and filtered with its own type.
+  A path is released, and the other copies are checked on disk, only when a file lets go
+  of its content: when it is ingested again with different content, or removed with
+  `remove_document(path=...)` from Python. Ingesting unchanged files, and deleting a file
+  on disk, do not run the check. `remove_document(content_hash=...)` removes that content
+  for every path without checking the disk.
+  At the check, a copy is dropped when it can be read and is not a regular file or holds
+  other bytes, or when it is not found and its folder can be listed. If the file cannot be
+  read, or it is not found and its folder cannot be listed or is missing (a permission
+  error, a renamed or deleted folder), the copy is kept and a warning is logged, so a copy
+  whose whole folder was deleted stays searchable until it is removed. Connector items
+  (email messages, calendar events) are not files and are kept without a check or a
+  warning. Copies ingested before this change are recorded the next time they are
+  ingested. When a store without the table is first opened, one row is recorded per
+  stored path, with the file type the earlier version stored, in the same transaction
+  that creates the table.
+  Known limits: a file that cannot be reached is not always told apart from a deleted
+  one, and is then dropped with its text and its tasks, including completed ones. This
+  happens when a file was replaced, after it was ingested, by a link into a folder that
+  is now offline, and when a drive is disconnected but leaves its empty mount folder
+  behind. The files on disk are not touched; ingesting the file again brings its text
+  back, but not the completed state of its tasks. A deleted file whose name contains `#`
+  (for example `b#1.txt`) is taken for a connector item and stays searchable, with no
+  warning. Removing a symbolic link can leave the file it pointed to listed with the
+  link's file type. Wrong file types recorded by a forced ingest on an earlier version
+  are carried over when the store is upgraded.
 - An ingest that stops before its vectors are written (full disk, killed process) is
   completed by ingesting the same files again with the same chunk settings; it used to
   be skipped and stay missing from search. Tasks the user already has, including

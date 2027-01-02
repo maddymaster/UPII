@@ -226,7 +226,7 @@ def test_store_from_an_earlier_version_is_upgraded_in_place(env):
     assert _stored(db, vec) == ["kept text"]
 
 
-# -- H-171: each holder keeps its own type and time ---------------------------------
+# -- each holder keeps its own type and time ---------------------------------
 def _types(db):
     return [(d["path"].rsplit("/", 1)[-1].rsplit("\\", 1)[-1], d["source_type"])
             for d in db.list_documents()]
@@ -317,7 +317,7 @@ def test_reingesting_a_path_keeps_its_first_ingest_time(env):
         conn.close()
 
 
-# -- H-171: a copy is checked before the content is left to it ----------------------
+# -- a copy is checked before the content is left to it ----------------------
 def _folder(db, vec, folder):
     return ingest_documents(LocalLoader().load(str(folder)), db, vec, HashEmbedder(),
                             RecursiveChunker())
@@ -442,7 +442,7 @@ def test_each_path_holds_exactly_one_content(env):
     assert sorted(n for _, n in rows) == [1, 1, 1]
 
 
-# -- H-171: repair keeps the user's tasks -------------------------------------------
+# -- repair keeps the user's tasks -------------------------------------------
 def _tasks(db):
     return sorted((t.description, t.status) for t in db.get_tasks())
 
@@ -509,7 +509,7 @@ def test_forced_reingest_does_not_duplicate_tasks(env):
     assert _tasks(db) == [("call bank", "pending")]
 
 
-# -- H-171: schema ---------------------------------------------------------------
+# -- schema ---------------------------------------------------------------
 def test_schema_is_the_two_approved_tables_without_extra_indexes(env):
     db, _, _ = env
     conn = db.get_connection()
