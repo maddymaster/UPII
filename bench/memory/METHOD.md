@@ -161,6 +161,9 @@ results.
   effect is not measured here. Two checks are reported beside the harness judge: the re-grade with
   the paper's judge prompt (`regrade.py`) and agreement with human labels on a blind sample of
   answers mixed across configurations.
+  The earlier hand-check used an unstratified random sample from one full-history run, labelled by
+  one reviewer blind to judge verdicts; it assesses agreement with that reviewer, not inter-reviewer
+  agreement or comparative performance across configurations.
 - **Contamination.** LoCoMo has been public since 2024 and may be in the training data of the
   answering models, so a model may answer some questions without the memories it is given. The
   no-context row measures what the answering model gets right with no retrieved context; every
