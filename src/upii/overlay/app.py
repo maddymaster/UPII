@@ -1,4 +1,10 @@
 
+"""The UPII overlay window: a webview-based query interface.
+
+The :class:`OverlayAPI` object is exposed to the embedded page as ``pywebview.api``;
+everything else in this module is private so the page cannot reach engine internals.
+"""
+
 import ipaddress
 import logging
 import os
@@ -435,12 +441,14 @@ class OverlayApp:
         self.visible = True  # pywebview shows the window when it starts
 
     def hide(self, source: str = "escape"):
+        """Hide the overlay window."""
         if self.window is not None and self.visible:
             self.window.hide()
             self.visible = False
             self._check(source, "hide", expect=False)
 
     def show(self, source: str = "hotkey"):
+        """Show (and restore) the overlay window."""
         if self.window is not None and not self.visible:
             self.window.show()
             self.window.restore()  # in case it was minimised
@@ -448,6 +456,7 @@ class OverlayApp:
             self._check(source, "show", expect=True)
 
     def toggle(self, source: str = "hotkey"):
+        """Toggle the visibility of the overlay window."""
         if self.visible:
             self.hide(source)
         else:
@@ -478,6 +487,7 @@ class OverlayApp:
         t.start()
 
     def launch(self):
+        """Launch the pywebview overlay window (blocks until closed)."""
         if not webview:
             print("Error: pywebview not installed. Run 'pip install pywebview'")
             return

@@ -1,3 +1,9 @@
+"""Source abstraction and consent-gated registry.
+
+Each ambient connector (email, calendar, etc.) implements :class:`Source` and
+registers itself so the inbox can enumerate enabled connectors.
+"""
+
 import abc
 import os
 import yaml
@@ -82,6 +88,7 @@ class SourceRegistry:
         self._save_state()
 
     def is_enabled(self, name: str) -> bool:
+        """Return True if consent is enabled for the named source."""
         return bool(self.enabled_state.get(name, False))
 
     def _audit(self, name: str, action: str, details: Dict[str, Any]):
@@ -91,6 +98,7 @@ class SourceRegistry:
         stg.log_audit(name, action, details)
 
     def enable(self, name: str):
+        """Enable the named source (start capture) and persist consent state."""
         if name not in self.sources:
             raise ValueError(f"Source {name} not found")
 
@@ -101,6 +109,7 @@ class SourceRegistry:
         logger.info(f"Source enabled: {name}")
 
     def disable(self, name: str):
+        """Disable the named source (stop capture) and persist consent state."""
         if name not in self.sources:
             raise ValueError(f"Source {name} not found")
 
@@ -134,6 +143,7 @@ class SourceRegistry:
             logger.error(f"Failed to save source state: {e}")
 
     def get_all(self) -> List[Dict]:
+        """Return a list of dicts describing every registered source."""
         return [
             {
                 "name": s.name,

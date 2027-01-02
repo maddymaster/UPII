@@ -1,3 +1,9 @@
+"""Local-only usage-metrics collector.
+
+Latency samples, error counts and daily counters are persisted in SQLite; nothing
+leaves the device.  :meth:`export_anonymized` returns an anonymised summary.
+"""
+
 import datetime
 import math
 import os

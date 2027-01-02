@@ -1,3 +1,8 @@
+"""File-system watcher with watchdog (native OS events) and a polling fallback.
+
+Registers a ``FileSystemSource`` at import time.
+"""
+
 import os
 import time
 import hashlib

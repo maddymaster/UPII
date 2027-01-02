@@ -54,6 +54,7 @@ class MCPConfig:
 
     @classmethod
     def load(cls, path: str = None) -> "MCPConfig":
+        """Load MCP settings from *path* (or the default location); returns defaults when absent."""
         path = path or cls.default_path()
         if not os.path.exists(path):
             return cls()
@@ -79,6 +80,7 @@ class MCPConfig:
         return cfg
 
     def save(self, path: str = None) -> str:
+        """Persist settings to *path* (or the default location) and return the path used."""
         path = path or self.default_path()
         os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
         with open(path, "w") as f:

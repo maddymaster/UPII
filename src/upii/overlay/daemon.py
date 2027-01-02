@@ -1,4 +1,6 @@
 
+"""Hotkey daemon that toggles the UPII overlay window."""
+
 import logging
 import threading
 
@@ -15,6 +17,7 @@ class HotkeyDaemon:
         self.app = app_instance
 
     def on_activate(self):
+        """Toggle the overlay when the hotkey is pressed."""
         logger.debug("overlay hotkey")
         try:
             self.app.toggle("hotkey")
@@ -22,7 +25,7 @@ class HotkeyDaemon:
             logger.warning(f"Could not toggle the overlay window: {e}")
 
     def start_listener(self):
-        # Cmd+Shift+K on Mac is <cmd>+<shift>+k
+        """Start listening for the global hotkey combo (Cmd+Shift+K / Ctrl+Shift+K)."""
         # pynput format: '<cmd>+<shift>+k'
         with keyboard.GlobalHotKeys({
                 '<cmd>+<shift>+k': self.on_activate,

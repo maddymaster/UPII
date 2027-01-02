@@ -1,3 +1,5 @@
+"""Email (.mbox, .eml) parser with optional sensitive-data minimisation."""
+
 import mailbox
 import os
 import email
