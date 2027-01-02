@@ -57,12 +57,16 @@ def _is_local_file_path(path: str, source_type: str) -> bool:
 def _still_holds(path: str, source_type: str, content_hash: str) -> bool:
     """Whether the holder at ``path`` still holds ``content_hash``.
 
-    Connector items cannot be checked and are kept. A local file no longer holds it only
-    when that is certain: the file is not a regular file, holds other bytes, or is gone
-    from a folder that can be read. If the file or its folder cannot be read, or the
-    folder itself is missing (a drive that is not mounted, a folder renamed or
-    deleted), the file is kept and a warning is logged: its content is never dropped
-    on a guess.
+    Connector items cannot be checked and are kept. A local file no longer holds it when
+    it can be read and is not a regular file or holds other bytes, or when it is not
+    found and its folder can be listed. If the file cannot be read, or it is not found
+    and its folder cannot be listed or is missing (a folder renamed or deleted), the
+    file is kept and a warning is logged.
+
+    Known limit: a file that cannot be reached is not always told apart from a deleted
+    one. A file replaced after its ingest by a link into a folder that is now offline,
+    or a file on a disconnected drive whose empty mount folder stays behind, is not
+    found in a folder that can be listed, so it is dropped.
     """
     if not _is_local_file_path(path, source_type):
         return True
